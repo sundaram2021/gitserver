@@ -25,6 +25,18 @@ func showChanges(includeUntracked bool) error {
 	}
 	fmt.Println("On branch", branch)
 	var changes []string
+	if state, err := readMerge(); err != nil {
+		return err
+	} else if state != nil {
+		fmt.Println("Merge in progress. Resolve conflicts and run merge --continue or merge --abort.")
+		for name, open := range state.Conflicts {
+			if open {
+				changes = append(changes, "conflict  "+name)
+			} else {
+				changes = append(changes, "resolved  "+name)
+			}
+		}
+	}
 	for name, id := range pending {
 		changes = append(changes, "staged    "+name)
 		head.Files[name] = id

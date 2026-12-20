@@ -28,8 +28,13 @@ func ListBranches() error {
 	return nil
 }
 
-func requireCleanIndex() error {
-	pending, err := readIndex()
+func requireCleanIndex() error { return local.requireCleanIndex() }
+
+func (r repository) requireCleanIndex() error {
+	if err := r.requireNoMerge(); err != nil {
+		return err
+	}
+	pending, err := r.readIndex()
 	if err != nil {
 		return err
 	}

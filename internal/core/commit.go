@@ -9,17 +9,20 @@ import (
 )
 
 type commit struct {
-	Parent    string    `json:"parent"`
-	Timestamp time.Time `json:"timestamp"`
-	Message   string    `json:"message"`
-	Files     tree      `json:"files"`
+	MergeParent string    `json:"merge_parent,omitempty"`
+	Parent      string    `json:"parent"`
+	Timestamp   time.Time `json:"timestamp"`
+	Message     string    `json:"message"`
+	Files       tree      `json:"files"`
 }
 
-func readCommit(id string) (commit, error) {
+func readCommit(id string) (commit, error) { return local.readCommit(id) }
+
+func (r repository) readCommit(id string) (commit, error) {
 	if id == "" {
 		return commit{Files: tree{}}, nil
 	}
-	data, err := readObject(id)
+	data, err := r.readObject(id)
 	if err != nil {
 		return commit{}, err
 	}
@@ -29,6 +32,9 @@ func readCommit(id string) (commit, error) {
 	}
 	if c.Timestamp.IsZero() || c.Message == "" || (c.Parent != "" && !objectID.MatchString(c.Parent)) {
 		return commit{}, fmt.Errorf("invalid commit metadata for %s", id)
+	}
+	if c.MergeParent != "" && (!objectID.MatchString(c.MergeParent) || c.Parent == "" || c.MergeParent == c.Parent) {
+		return commit{}, fmt.Errorf("invalid merge parent for %s", id)
 	}
 	return c, c.Files.validate()
 }
@@ -55,6 +61,9 @@ func CommitChanges(message []string) error {
 	if err != nil {
 		return err
 	}
+	if err := local.requireNoMerge(); err != nil {
+		return err
+	}
 	pending, err := readIndex()
 	if err != nil {
 		return err
@@ -69,6 +78,9 @@ func CommitChanges(message []string) error {
 		head.Files[name] = id
 	}
 	next := commit{Parent: parent, Timestamp: time.Now().UTC(), Message: msg, Files: head.Files}
+	if err := next.Files.validate(); err != nil {
+		return err
+	}
 	data, err := json.Marshal(next)
 	if err != nil {
 		return err

@@ -13,6 +13,7 @@ import (
 type tree map[string]string
 
 func metadata(name string) bool {
+	name = strings.TrimRight(name, " .")
 	return strings.EqualFold(name, ".git") || strings.EqualFold(name, store)
 }
 
@@ -21,7 +22,7 @@ func validFile(name string) bool {
 		return false
 	}
 	for _, part := range strings.Split(name, string(os.PathSeparator)) {
-		if metadata(part) {
+		if metadata(part) || strings.ContainsAny(part, ":\\\x00") {
 			return false
 		}
 	}
@@ -36,12 +37,19 @@ func (files tree) validate() error {
 		if !validFile(name) || !objectID.MatchString(id) {
 			return fmt.Errorf("invalid index entry %q", name)
 		}
+		for dir := filepath.Dir(name); dir != "."; dir = filepath.Dir(dir) {
+			if files[dir] != "" {
+				return fmt.Errorf("path is both a file and directory: %q", dir)
+			}
+		}
 	}
 	return nil
 }
 
-func readIndex() (tree, error) {
-	data, err := readRegular(indexPath)
+func readIndex() (tree, error) { return local.readIndex() }
+
+func (r repository) readIndex() (tree, error) {
+	data, err := readRegular(r.path(indexPath))
 	if err != nil {
 		return nil, err
 	}
@@ -69,9 +77,17 @@ func readWorkingFile(name string) ([]byte, error) {
 }
 
 func AddFile(paths []string) error {
-	_, _, head, err := currentCommit()
+	branch, tip, head, err := currentCommit()
 	if err != nil {
 		return err
+	}
+	if state, err := readMerge(); err != nil {
+		return err
+	} else if state != nil {
+		if state.Branch != branch || state.Ours != tip {
+			return fmt.Errorf("branch changed during merge")
+		}
+		return state.resolve("file", paths)
 	}
 	pending, err := readIndex()
 	if err != nil {
@@ -92,6 +108,12 @@ func AddFile(paths []string) error {
 		} else {
 			pending[name] = id
 		}
+	}
+	for name, id := range pending {
+		head.Files[name] = id
+	}
+	if err := head.Files.validate(); err != nil {
+		return err
 	}
 	data, err := json.Marshal(pending)
 	if err != nil {

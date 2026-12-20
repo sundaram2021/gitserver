@@ -24,7 +24,34 @@ var (
 	objectID   = regexp.MustCompile(`^[a-f0-9]{40}$`)
 )
 
+// repository identifies a working directory, never a .git directory.
+type repository string
+
+const local repository = "."
+
+func (r repository) path(name string) string { return filepath.Join(string(r), name) }
+
+func (r repository) checkRoot() error {
+	root, err := filepath.Abs(string(r))
+	if err != nil {
+		return err
+	}
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		return err
+	}
+	for dir := root; dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+		if metadata(filepath.Base(dir)) {
+			return fmt.Errorf("cannot operate inside repository metadata")
+		}
+	}
+	return nil
+}
+
 func InitializeRepository() error {
+	if err := local.checkRoot(); err != nil {
+		return err
+	}
 	// Never truncate a branch when init runs twice.
 	for _, dir := range []string{store, store + "/refs", heads, objects} {
 		if err := os.Mkdir(dir, 0755); err != nil {
@@ -72,10 +99,15 @@ func replace(path string, data []byte) error {
 	return os.Rename(f.Name(), path)
 }
 
-func currentBranch() (string, error) {
+func currentBranch() (string, error) { return local.currentBranch() }
+
+func (r repository) currentBranch() (string, error) {
+	if err := r.checkRoot(); err != nil {
+		return "", err
+	}
 	// Refuse symlinked metadata directories, including links to a real .git.
 	for _, dir := range []string{store, store + "/refs", heads, objects} {
-		info, err := os.Lstat(dir)
+		info, err := os.Lstat(r.path(dir))
 		if err != nil {
 			return "", err
 		}
@@ -83,7 +115,7 @@ func currentBranch() (string, error) {
 			return "", fmt.Errorf("expected a directory at %q", dir)
 		}
 	}
-	data, err := readRegular(headPath)
+	data, err := readRegular(r.path(headPath))
 	if err != nil {
 		return "", err
 	}
@@ -94,11 +126,13 @@ func currentBranch() (string, error) {
 	return branch, nil
 }
 
-func branchTip(branch string) (string, error) {
+func branchTip(branch string) (string, error) { return local.branchTip(branch) }
+
+func (r repository) branchTip(branch string) (string, error) {
 	if !branchName.MatchString(branch) {
 		return "", fmt.Errorf("invalid branch name %q", branch)
 	}
-	data, err := readRegular(filepath.Join(heads, branch))
+	data, err := readRegular(r.path(filepath.Join(heads, branch)))
 	if err != nil {
 		return "", err
 	}
@@ -114,11 +148,13 @@ func writeObject(data []byte) (string, error) {
 	return id, replace(filepath.Join(objects, id), data)
 }
 
-func readObject(id string) ([]byte, error) {
+func readObject(id string) ([]byte, error) { return local.readObject(id) }
+
+func (r repository) readObject(id string) ([]byte, error) {
 	if !objectID.MatchString(id) {
 		return nil, fmt.Errorf("invalid object ID %q", id)
 	}
-	data, err := readRegular(filepath.Join(objects, id))
+	data, err := readRegular(r.path(filepath.Join(objects, id)))
 	if err != nil {
 		return nil, err
 	}
@@ -126,4 +162,34 @@ func readObject(id string) ([]byte, error) {
 		return nil, fmt.Errorf("corrupt object %s", id)
 	}
 	return data, nil
+}
+
+// LockWrites serializes CLI writers. Never wait for a peer while holding a
+// local lock, so simultaneous pushes in opposite directions cannot deadlock.
+func LockWrites() (func(), error) { return local.lock() }
+
+func (r repository) lock() (func(), error) {
+	if _, err := r.currentBranch(); err != nil {
+		return nil, err
+	}
+	path := r.path(store + "/write.lock")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("cannot acquire repository lock: %w", err)
+	}
+	f.Close()
+	return func() { os.Remove(path) }, nil
+}
+
+// CreateProfile keeps optional profiling output out of repository metadata.
+// Require a fresh file so a mistaken flag cannot truncate an existing file.
+func CreateProfile(path string) (*os.File, error) {
+	path = filepath.Clean(path)
+	if metadata(filepath.Base(path)) {
+		return nil, fmt.Errorf("invalid profile path")
+	}
+	if err := repository(filepath.Dir(path)).checkRoot(); err != nil {
+		return nil, err
+	}
+	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 }
