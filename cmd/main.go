@@ -3,10 +3,11 @@ package main
 import (
 	"flag"
 	"fmt"
-	"gitserver/internal/core"
 	"os"
 	"runtime"
 	"runtime/pprof"
+
+	"gitserver/internal/core"
 )
 
 var (
@@ -14,7 +15,44 @@ var (
 	memprofile = flag.String("memprofile", "", "write memory profile to file")
 )
 
+const usage = `GitServer · versioned file snapshots in .mygitserver/
+
+Usage
+  mygitserver [profile flags] <command> [options]
+
+Record and inspect
+  init                       Create an empty main branch
+  add <files...>             Stage bytes or resolve a conflict manually
+  rm <files...>              Stage deletions and keep files on disk
+  commit -m <message>        Record the staged snapshot
+  status | diff | log        Inspect paths and history
+  show [--conflict] <file>   Read a committed file or inspect a conflict
+  export <file>              Restore a missing file
+
+Branches and integration
+  branch [name]              List or create branches
+  checkout [--worktree] <branch>
+  merge [--worktree] <branch>|--continue|--abort
+  resolve --ours|--theirs <files...>
+  rebase --dry-run <branch>
+  rebase [--worktree] --apply <branch>
+
+GitServer peers
+  serve [host:port]          Serve over mutual TLS
+  push <path-or-https-url> [branch]
+  pull [--worktree] <path-or-https-url> [branch]
+
+Native Git
+  git-import [--worktree] <git-path> [branch]
+  git-export <bare-git-path> [branch]
+
+Use --worktree to apply changed files on disk. Without it only history moves.`
+
 func main() {
+	flag.Usage = func() {
+		fmt.Fprintln(flag.CommandLine.Output(), usage)
+		flag.PrintDefaults()
+	}
 	flag.Parse()
 	args := flag.Args()
 
@@ -54,19 +92,28 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: mygitserver <init|add|rm|serve|commit|branch|checkout|merge|resolve|show|export|push|pull|log|rebase|status|diff>")
+		return fmt.Errorf("missing command, run mygitserver --help")
 	}
-	worktree := len(args) > 1 && args[1] == "--worktree" && (args[0] == "checkout" || args[0] == "merge" || args[0] == "pull")
-	if worktree {
-		args = append([]string{args[0]}, args[2:]...)
+	if args[0] == "help" {
+		fmt.Println(usage)
+		return nil
+	}
+	worktree := false
+	switch args[0] {
+	case "checkout", "merge", "pull", "git-import", "rebase":
+		if len(args) > 1 && args[1] == "--worktree" {
+			worktree = true
+			args = append([]string{args[0]}, args[2:]...)
+		}
+	}
+	if args[0] == "branch" && len(args) == 1 {
+		return core.ListBranches()
+	}
+	if args[0] == "rebase" && len(args) == 3 && args[1] == "--dry-run" && !worktree {
+		return core.PreviewRebase(args[2])
 	}
 	switch args[0] {
-	case "branch":
-		if len(args) == 1 {
-			return core.ListBranches()
-		}
-		fallthrough
-	case "add", "rm", "commit", "checkout", "merge", "resolve", "push", "pull", "export":
+	case "add", "rm", "commit", "branch", "checkout", "merge", "resolve", "push", "pull", "git-import", "git-export", "export", "rebase":
 		release, err := core.LockWrites()
 		if err != nil {
 			return err
@@ -146,6 +193,18 @@ func run(args []string) error {
 			return fmt.Errorf("usage: mygitserver export <file>")
 		}
 		return core.Export(args[1])
+	case "git-import", "git-export":
+		if len(args) != 2 && len(args) != 3 {
+			return fmt.Errorf("usage: mygitserver git-import [--worktree] <git-path> [branch] or git-export <bare-git-path> [branch]")
+		}
+		var branch string
+		if len(args) == 3 {
+			branch = args[2]
+		}
+		if args[0] == "git-import" {
+			return core.ImportGit(args[1], branch, worktree)
+		}
+		return core.ExportGit(args[1], branch)
 	case "push", "pull":
 		if len(args) != 2 && len(args) != 3 {
 			return fmt.Errorf("usage: mygitserver %s <repository-path-or-https-url> [branch]", args[0])
@@ -159,10 +218,10 @@ func run(args []string) error {
 		}
 		return core.PullInto(args[1], branch, worktree)
 	case "rebase":
-		if len(args) != 3 || args[1] != "--dry-run" {
-			return fmt.Errorf("only a preview is available: mygitserver rebase --dry-run <branch>")
+		if len(args) != 3 || args[1] != "--apply" {
+			return fmt.Errorf("usage: mygitserver rebase --dry-run <branch> or rebase [--worktree] --apply <branch>")
 		}
-		return core.PreviewRebase(args[2])
+		return core.Rebase(args[2], worktree)
 	case "status":
 		return core.Status()
 	case "log":

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -14,6 +15,8 @@ type commit struct {
 	Timestamp   time.Time `json:"timestamp"`
 	Message     string    `json:"message"`
 	Files       tree      `json:"files"`
+	Executable  []string  `json:"executable,omitempty"`
+	GitRaw      []byte    `json:"git_raw,omitempty"`
 }
 
 func readCommit(id string) (commit, error) { return local.readCommit(id) }
@@ -35,6 +38,11 @@ func (r repository) readCommit(id string) (commit, error) {
 	}
 	if c.MergeParent != "" && (!objectID.MatchString(c.MergeParent) || c.Parent == "" || c.MergeParent == c.Parent) {
 		return commit{}, fmt.Errorf("invalid merge parent for %s", id)
+	}
+	for i, path := range c.Executable {
+		if c.Files[path] == "" || (i > 0 && path <= c.Executable[i-1]) {
+			return commit{}, fmt.Errorf("invalid executable paths for %s", id)
+		}
 	}
 	return c, c.Files.validate()
 }
@@ -84,7 +92,8 @@ func CommitChanges(message []string) error {
 		}
 		head.Files[name] = id
 	}
-	next := commit{Parent: parent, Timestamp: time.Now().UTC(), Message: msg, Files: head.Files}
+	next := commit{Parent: parent, Timestamp: time.Now().UTC(), Message: msg, Files: head.Files,
+		Executable: slices.DeleteFunc(head.Executable, func(name string) bool { return head.Files[name] == "" })}
 	if err := next.Files.validate(); err != nil {
 		return err
 	}
@@ -104,4 +113,23 @@ func CommitChanges(message []string) error {
 	}
 	fmt.Printf("[%s %s] %s\n", branch, id, msg)
 	return nil
+}
+
+// New GitServer files are non-executable. Preserve imported executable bits
+// across content edits. A mode-only change on one side is a separate edit.
+func mergeModes(base, ours, theirs commit, files tree) []string {
+	var executable []string
+	for path := range files {
+		_, b := slices.BinarySearch(base.Executable, path)
+		_, o := slices.BinarySearch(ours.Executable, path)
+		_, t := slices.BinarySearch(theirs.Executable, path)
+		if ours.Files[path] == "" || (theirs.Files[path] != "" && o == b) {
+			o = t
+		}
+		if o {
+			executable = append(executable, path)
+		}
+	}
+	slices.Sort(executable)
+	return executable
 }

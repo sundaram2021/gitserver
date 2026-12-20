@@ -148,7 +148,20 @@ func integrate(incoming string, worktree bool) error {
 		return err
 	}
 	s := mergeState{Branch: current, Base: base, Ours: original, Theirs: incoming, Files: tree{}, Conflicts: make(map[string]bool)}
-	ancestor := left.commits[base].Files
+	if err := s.combine(left.commits[base], ours, theirs); err != nil {
+		return err
+	}
+	if len(s.Conflicts) > 0 {
+		if err := s.save(); err != nil {
+			return err
+		}
+		return fmt.Errorf("merge conflicts in %q; inspect with show --conflict, then resolve and run merge --continue", s.unresolved())
+	}
+	return s.finish(worktree)
+}
+
+func (s *mergeState) combine(base, ours, theirs commit) error {
+	ancestor := base.Files
 	paths := make(map[string]bool)
 	for _, files := range []tree{ancestor, ours.Files, theirs.Files} {
 		for name := range files {
@@ -167,13 +180,7 @@ func integrate(incoming string, worktree bool) error {
 			s.Files[path] = id
 		}
 	}
-	if len(s.Conflicts) > 0 {
-		if err := s.save(); err != nil {
-			return err
-		}
-		return fmt.Errorf("merge conflicts in %q; inspect with show --conflict, then resolve and run merge --continue", s.unresolved())
-	}
-	return s.finish(worktree)
+	return nil
 }
 
 func verifySnapshot(files tree) error {
@@ -224,6 +231,19 @@ func (s *mergeState) finish(worktree bool) error {
 		return err
 	}
 	c := commit{Parent: s.Ours, MergeParent: s.Theirs, Files: s.Files, Timestamp: time.Now().UTC(), Message: fmt.Sprintf("Merge %.12s into %s", s.Theirs, s.Branch)}
+	base, err := readCommit(s.Base)
+	if err != nil {
+		return err
+	}
+	ours, err := readCommit(s.Ours)
+	if err != nil {
+		return err
+	}
+	theirs, err := readCommit(s.Theirs)
+	if err != nil {
+		return err
+	}
+	c.Executable = mergeModes(base, ours, theirs, c.Files)
 	data, err := json.Marshal(c)
 	if err != nil {
 		return err
