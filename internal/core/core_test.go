@@ -1,165 +1,193 @@
 package core
 
 import (
-	"io/ioutil"
 	"os"
 	"path/filepath"
 	"testing"
 )
 
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// These tests run serially. Never clean up a developer's real working directory.
+func tempWorkingDir(t *testing.T) {
+	t.Helper()
+	original, err := os.Getwd()
+	must(t, err)
+	must(t, os.Chdir(t.TempDir()))
+	t.Cleanup(func() { must(t, os.Chdir(original)) })
+}
+
 func setupTestRepo(t *testing.T) {
-	if err := os.RemoveAll(".mygitserver"); err != nil {
-		t.Fatalf("Failed to clean up test environment: %v", err)
-	}
-
-	InitializeRepository()
+	t.Helper()
+	tempWorkingDir(t)
+	must(t, InitializeRepository())
 }
 
-func cleanupTestRepo(t *testing.T) {
-	if err := os.RemoveAll(".mygitserver"); err != nil {
-		t.Fatalf("Failed to clean up after test: %v", err)
-	}
+func write(t *testing.T, name, contents string) {
+	t.Helper()
+	must(t, os.WriteFile(name, []byte(contents), 0644))
 }
 
-func TestInitializeRepository(t *testing.T) {
+func read(t *testing.T, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(name)
+	must(t, err)
+	return string(data)
+}
+
+func tip(t *testing.T, branch string) string {
+	t.Helper()
+	id, err := branchTip(branch)
+	must(t, err)
+	if id == "" {
+		t.Fatalf("%s has no commit", branch)
+	}
+	return id
+}
+
+func record(t *testing.T, message string) {
+	t.Helper()
+	write(t, "a", message)
+	must(t, AddFile([]string{"a"}))
+	must(t, CommitChanges([]string{message}))
+}
+
+func TestCommitSnapshotAndStorageIsolation(t *testing.T) {
 	setupTestRepo(t)
-	defer cleanupTestRepo(t)
+	must(t, os.MkdirAll(".git/objects", 0755))
+	write(t, ".git/HEAD", "real Git state")
+	write(t, "a", "original")
+	must(t, AddFile([]string{"a"}))
+	write(t, "a", "edited after add")
+	must(t, CommitChanges([]string{"first"}))
+	first := tip(t, "main")
 
-	if _, err := os.Stat(".mygitserver"); os.IsNotExist(err) {
-		t.Fatalf(".mygitserver directory not created")
+	write(t, "b", "second file")
+	must(t, AddFile([]string{"b"}))
+	must(t, CommitChanges([]string{"second"}))
+	_, _, head, err := currentCommit()
+	must(t, err)
+	if head.Parent != first || head.Message != "second" || len(head.Files) != 2 {
+		t.Fatalf("unexpected snapshot: %+v", head)
 	}
-
-	headPath := filepath.Join(".mygitserver", "HEAD")
-	if _, err := os.Stat(headPath); os.IsNotExist(err) {
-		t.Fatalf("HEAD not created in .mygitserver")
+	if got := read(t, filepath.Join(objects, head.Files["a"])); got != "original" {
+		t.Fatalf("expected version captured at add, got %q", got)
 	}
-
-	refsPath := filepath.Join(".mygitserver", "refs", "heads")
-	if _, err := os.Stat(refsPath); os.IsNotExist(err) {
-		t.Fatalf("refs/heads not created in .mygitserver")
+	pending, err := readIndex()
+	must(t, err)
+	if len(pending) != 0 || CommitChanges([]string{"empty"}) == nil {
+		t.Fatal("expected clean staging area after commit")
 	}
-
-	objectsPath := filepath.Join(".mygitserver", "objects")
-	if _, err := os.Stat(objectsPath); os.IsNotExist(err) {
-		t.Fatalf("objects directory not created in .mygitserver")
+	if read(t, headPath) != headPrefix+"main" || read(t, ".git/HEAD") != "real Git state" {
+		t.Fatal("commit overwrote a HEAD")
 	}
-}
-
-func TestAddFile(t *testing.T) {
-	setupTestRepo(t)
-	defer cleanupTestRepo(t)
-
-	testFileName := "testfile.txt"
-	if err := ioutil.WriteFile(testFileName, []byte("test content"), 0644); err != nil {
-		t.Fatalf("Failed to create test file: %v", err)
+	entries, err := os.ReadDir(".git/objects")
+	must(t, err)
+	if len(entries) > 0 {
+		t.Fatal("found new objects under .git")
 	}
-	defer os.Remove(testFileName)
-
-	AddFile([]string{testFileName})
-
-	stagedFiles, err := ioutil.ReadDir(filepath.Join(".mygitserver", "objects"))
-	if err != nil {
-		t.Fatalf("Failed to read objects directory: %v", err)
-	}
-
-	if len(stagedFiles) == 0 {
-		t.Fatalf("No objects were created after adding file")
+	last := tip(t, "main")
+	if InitializeRepository() == nil || tip(t, "main") != last {
+		t.Fatal("init should preserve existing repositories")
 	}
 }
 
-func TestCommitChanges(t *testing.T) {
+func TestFastForwardAndDivergence(t *testing.T) {
 	setupTestRepo(t)
-	defer cleanupTestRepo(t)
-
-	testFileName := "testfile.txt"
-	if err := ioutil.WriteFile(testFileName, []byte("test content"), 0644); err != nil {
-		t.Fatalf("Failed to create test file: %v", err)
+	record(t, "base")
+	base := tip(t, "main")
+	must(t, CreateBranch("topic"))
+	if tip(t, "topic") != base {
+		t.Fatal("branch did not start at main")
 	}
-	defer os.Remove(testFileName)
-
-	AddFile([]string{testFileName})
-
-	CommitChanges([]string{"Initial commit"})
-
-	commitFiles, err := ioutil.ReadDir(filepath.Join(".mygitserver", "objects"))
-	if err != nil {
-		t.Fatalf("Failed to read objects directory: %v", err)
+	must(t, SwitchBranch("topic"))
+	record(t, "one")
+	record(t, "two")
+	source := tip(t, "topic")
+	if tip(t, "main") != base {
+		t.Fatal("commits advanced the wrong branch")
+	}
+	must(t, SwitchBranch("main"))
+	write(t, "a", "local edits")
+	must(t, MergeBranch("topic"))
+	must(t, MergeBranch("topic"))
+	if tip(t, "main") != source || read(t, "a") != "local edits" {
+		t.Fatal("expected only the branch tip to advance")
+	}
+	entries, err := history("main")
+	must(t, err)
+	if len(entries) != 3 || entries[0].Message != "two" || entries[2].ID != base {
+		t.Fatalf("unexpected log: %+v", entries)
 	}
 
-	if len(commitFiles) == 0 {
-		t.Fatalf("No commit objects were created after commit")
+	record(t, "main only")
+	mainTip := tip(t, "main")
+	must(t, MergeBranch("topic")) // Incoming tip is already an ancestor.
+	if tip(t, "main") != mainTip {
+		t.Fatal("merge moved main backwards")
 	}
-
-	headFilePath := filepath.Join(".mygitserver", "refs", "heads", "main")
-	headContent, err := ioutil.ReadFile(headFilePath)
-	if err != nil {
-		t.Fatalf("Failed to read main branch file: %v", err)
+	must(t, SwitchBranch("topic"))
+	record(t, "topic only")
+	other := tip(t, "topic")
+	must(t, PreviewRebase("main"))
+	if MergeBranch("main") == nil {
+		t.Fatal("divergent merge should fail")
 	}
-
-	if len(headContent) == 0 {
-		t.Fatalf("No commit hash found in the main branch after commit")
+	if tip(t, "topic") != other || tip(t, "main") != mainTip {
+		t.Fatal("preview or failed merge changed refs")
 	}
 }
 
-func TestCreateBranch(t *testing.T) {
+func TestRefusePendingChangesAndCorruption(t *testing.T) {
 	setupTestRepo(t)
-	defer cleanupTestRepo(t)
-
-	testFileName := "testfile.txt"
-	if err := ioutil.WriteFile(testFileName, []byte("test content"), 0644); err != nil {
-		t.Fatalf("Failed to create test file: %v", err)
+	record(t, "base")
+	base := tip(t, "main")
+	must(t, CreateBranch("topic"))
+	must(t, SwitchBranch("topic"))
+	write(t, "a", "pending")
+	must(t, AddFile([]string{"a"}))
+	if SwitchBranch("main") == nil || MergeBranch("main") == nil {
+		t.Fatal("staged changes must block checkout and merge")
 	}
-	defer os.Remove(testFileName)
-
-	AddFile([]string{testFileName})
-	CommitChanges([]string{"Initial commit"})
-
-	CreateBranch("feature")
-
-	branchFilePath := filepath.Join(".mygitserver", "refs", "heads", "feature")
-	if _, err := os.Stat(branchFilePath); os.IsNotExist(err) {
-		t.Fatalf("Branch 'feature' was not created")
-	}
-
-	mainBranchHash, _ := ioutil.ReadFile(filepath.Join(".mygitserver", "refs", "heads", "main"))
-	featureBranchHash, _ := ioutil.ReadFile(branchFilePath)
-	if string(mainBranchHash) != string(featureBranchHash) {
-		t.Fatalf("Feature branch commit hash does not match main branch commit hash")
+	must(t, CommitChanges([]string{"topic change"}))
+	must(t, SwitchBranch("main"))
+	write(t, filepath.Join(objects, tip(t, "topic")), "broken")
+	if MergeBranch("topic") == nil || tip(t, "main") != base {
+		t.Fatal("merge should refuse corrupt history")
 	}
 }
 
-func TestMergeBranch(t *testing.T) {
+func TestRejectInvalidPathsAndRefs(t *testing.T) {
 	setupTestRepo(t)
-	defer cleanupTestRepo(t)
-
-	testFileName := "testfile.txt"
-	if err := ioutil.WriteFile(testFileName, []byte("main branch content"), 0644); err != nil {
-		t.Fatalf("Failed to create test file: %v", err)
+	must(t, os.Mkdir(".git", 0755))
+	write(t, ".git/HEAD", "untouched")
+	for _, path := range []string{"../outside", ".mygitserver/HEAD", ".git/HEAD"} {
+		if AddFile([]string{path}) == nil {
+			t.Errorf("accepted path %q", path)
+		}
 	}
-	defer os.Remove(testFileName)
-
-	AddFile([]string{testFileName})
-	CommitChanges([]string{"Initial commit on main branch"})
-
-	CreateBranch("feature")
-	SwitchBranch("feature")
-
-	if err := ioutil.WriteFile(testFileName, []byte("feature branch content"), 0644); err != nil {
-		t.Fatalf("Failed to modify test file in feature branch: %v", err)
+	for _, name := range []string{"../HEAD", "", "../../objects/x", "."} {
+		if CreateBranch(name) == nil || SwitchBranch(name) == nil || MergeBranch(name) == nil {
+			t.Errorf("accepted branch %q", name)
+		}
 	}
-
-	AddFile([]string{testFileName})
-	CommitChanges([]string{"Feature branch commit"})
-
-	SwitchBranch("main")
-	MergeBranch("feature")
-
-	mainBranchHash, err := ioutil.ReadFile(filepath.Join(".mygitserver", "refs", "heads", "main"))
-	if err != nil {
-		t.Fatalf("Failed to read main branch after merge: %v", err)
+	if read(t, ".git/HEAD") != "untouched" {
+		t.Fatal("metadata file modified")
 	}
+}
 
-	if len(mainBranchHash) == 0 {
-		t.Fatalf("Main branch was not updated with the merge commit")
+func TestRejectSymlinkedStore(t *testing.T) {
+	tempWorkingDir(t)
+	must(t, os.Mkdir(".git", 0755))
+	if err := os.Symlink(".git", store); err != nil {
+		t.Skip("cannot create test symlink:", err)
+	}
+	if InitializeRepository() == nil || CommitChanges([]string{"unsafe"}) == nil {
+		t.Fatal("symlinked store must be rejected")
 	}
 }

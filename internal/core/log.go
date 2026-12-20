@@ -1,96 +1,51 @@
 package core
 
 import (
-	"bufio"
 	"fmt"
-	"io/ioutil"
-	"os"
-	"path/filepath"
-	"strings"
+	"time"
 )
 
-func Log() {
-	headContent, err := ioutil.ReadFile(filepath.Join(".mygitserver", "HEAD"))
+type entry struct {
+	ID      string
+	Message string
+	Date    time.Time
+}
+
+// history follows the single parent chain from the tip to its root.
+func history(branch string) ([]entry, error) {
+	id, err := branchTip(branch)
 	if err != nil {
-		fmt.Println("Error reading HEAD:", err)
-		return
+		return nil, err
 	}
-
-	currentBranch := strings.TrimSpace(strings.TrimPrefix(string(headContent), "ref: refs/heads/"))
-	branchPath := filepath.Join(".mygitserver", "refs", "heads", currentBranch)
-
-	commitHash, err := ioutil.ReadFile(branchPath)
-	if err != nil {
-		fmt.Printf("Error reading branch '%s': %v\n", currentBranch, err)
-		return
-	}
-
-	fmt.Printf("Commit history for branch '%s':\n", currentBranch)
-	for len(commitHash) > 0 {
-		commitFilePath := filepath.Join(".mygitserver", "objects", strings.TrimSpace(string(commitHash)))
-		commitContent, err := ioutil.ReadFile(commitFilePath)
+	var result []entry
+	seen := make(map[string]bool)
+	for id != "" {
+		if seen[id] {
+			return nil, fmt.Errorf("cycle in history at %s", id)
+		}
+		seen[id] = true
+		c, err := readCommit(id)
 		if err != nil {
-			fmt.Printf("Error reading commit object: %v\n", err)
-			return
+			return nil, err
 		}
-
-		fmt.Printf("Commit: %s\n", strings.TrimSpace(string(commitHash)))
-		fmt.Println(commitContent)
-
-		scanner := bufio.NewScanner(strings.NewReader(string(commitContent)))
-		parentHash := ""
-		for scanner.Scan() {
-			line := scanner.Text()
-			if strings.HasPrefix(line, "parent:") {
-				parentHash = strings.TrimSpace(strings.TrimPrefix(line, "parent:"))
-				break
-			}
-		}
-
-		commitHash = []byte(parentHash)
-		if len(parentHash) == 0 {
-			break
-		}
+		result = append(result, entry{id, c.Message, c.Timestamp})
+		id = c.Parent
 	}
+	return result, nil
 }
 
-func printCommit(commitHash string) {
-	commitPath := filepath.Join(".mygitserver", "objects", commitHash)
-	file, err := os.Open(commitPath)
+func Log() error {
+	branch, err := currentBranch()
 	if err != nil {
-		fmt.Println("Error reading commit:", err)
-		return
+		return err
 	}
-	defer file.Close()
-
-	scanner := bufio.NewScanner(file)
-	fmt.Printf("commit %s\n", commitHash)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.HasPrefix(line, "message:") {
-			fmt.Printf("    %s\n", strings.TrimPrefix(line, "message: "))
-		} else if strings.HasPrefix(line, "timestamp:") {
-			fmt.Printf("    Date: %s\n", strings.TrimPrefix(line, "timestamp: "))
-		}
-	}
-	fmt.Println()
-}
-
-func getParentCommit(commitHash string) string {
-	commitPath := filepath.Join(".mygitserver", "objects", commitHash)
-	file, err := os.Open(commitPath)
+	entries, err := history(branch)
 	if err != nil {
-		fmt.Println("Error reading commit:", err)
-		return ""
+		return err
 	}
-	defer file.Close()
-
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.HasPrefix(line, "parent:") {
-			return strings.TrimSpace(strings.TrimPrefix(line, "parent: "))
-		}
+	fmt.Println("Commit history for", branch)
+	for _, e := range entries {
+		fmt.Printf("commit %s\nDate: %s\n    %s\n\n", e.ID, e.Date.Format(time.RFC3339), e.Message)
 	}
-	return ""
+	return nil
 }

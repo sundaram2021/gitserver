@@ -1,60 +1,105 @@
 package core
 
 import (
+	"encoding/json"
 	"fmt"
-	"gitserver/internal/utils"
-	"io"
 	"os"
 	"path/filepath"
+	"strings"
+	"unicode/utf8"
 )
 
-func AddFile(paths []string) {
-	for _, path := range paths {
-		if _, err := os.Stat(path); err != nil {
-			fmt.Printf("File %s does not exist.\n", path)
-			continue
-		}
+// The index contains only pending changes to the current commit's snapshot.
+type tree map[string]string
 
-		hash, err := generateFileHash(path)
+func metadata(name string) bool {
+	return strings.EqualFold(name, ".git") || strings.EqualFold(name, store)
+}
+
+func validFile(name string) bool {
+	if !filepath.IsLocal(name) || filepath.Clean(name) != name || !utf8.ValidString(name) || name == "." {
+		return false
+	}
+	for _, part := range strings.Split(name, string(os.PathSeparator)) {
+		if metadata(part) {
+			return false
+		}
+	}
+	return true
+}
+
+func (files tree) validate() error {
+	if files == nil {
+		return fmt.Errorf("missing file index")
+	}
+	for name, id := range files {
+		if !validFile(name) || !objectID.MatchString(id) {
+			return fmt.Errorf("invalid index entry %q", name)
+		}
+	}
+	return nil
+}
+
+func readIndex() (tree, error) {
+	data, err := readRegular(indexPath)
+	if err != nil {
+		return nil, err
+	}
+	var files tree
+	if err := json.Unmarshal(data, &files); err != nil {
+		return nil, err
+	}
+	return files, files.validate()
+}
+
+func readWorkingFile(name string) ([]byte, error) {
+	if !validFile(name) {
+		return nil, fmt.Errorf("invalid file path %q", name)
+	}
+	for dir := filepath.Dir(name); dir != "."; dir = filepath.Dir(dir) {
+		info, err := os.Lstat(dir)
 		if err != nil {
-			fmt.Println("Error hashing file:", err)
-			continue
+			return nil, err
 		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("expected a directory at %q", dir)
+		}
+	}
+	return readRegular(name)
+}
 
-		objectPath := filepath.Join(".git", "objects", hash)
-		if _, err := os.Stat(objectPath); os.IsNotExist(err) {
-			if err := copyFileToObject(path, objectPath); err != nil {
-				fmt.Println("Error storing file:", err)
-				continue
-			}
-			fmt.Printf("File %s added to staging (hash: %s).\n", path, hash)
+func AddFile(paths []string) error {
+	_, _, head, err := currentCommit()
+	if err != nil {
+		return err
+	}
+	pending, err := readIndex()
+	if err != nil {
+		return err
+	}
+	for _, path := range paths {
+		name := filepath.Clean(path)
+		data, err := readWorkingFile(name)
+		if err != nil {
+			return err
+		}
+		id, err := writeObject(data)
+		if err != nil {
+			return err
+		}
+		if head.Files[name] == id {
+			delete(pending, name)
 		} else {
-			fmt.Printf("File %s already staged (hash: %s).\n", path, hash)
+			pending[name] = id
 		}
 	}
-}
-
-func generateFileHash(filePath string) (string, error) {
-	content, err := os.ReadFile(filePath)
-	if err != nil {
-		return "", err
-	}
-	return utils.GenerateHash(string(content)), nil
-}
-
-func copyFileToObject(srcPath, dstPath string) error {
-	srcFile, err := os.Open(srcPath)
+	data, err := json.Marshal(pending)
 	if err != nil {
 		return err
 	}
-	defer srcFile.Close()
-
-	dstFile, err := os.Create(dstPath)
-	if err != nil {
+	if err := replace(indexPath, data); err != nil {
 		return err
 	}
-	defer dstFile.Close()
-
-	_, err = io.Copy(dstFile, srcFile)
-	return err
+	fmt.Printf("%d file(s) staged\n", len(pending))
+	return nil
 }

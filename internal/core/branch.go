@@ -2,96 +2,86 @@ package core
 
 import (
 	"fmt"
-	"io/ioutil"
 	"os"
 	"path/filepath"
-	"strings"
 )
 
-func ListBranches() {
-	headContent, err := ioutil.ReadFile(".mygitserver/HEAD")
+func ListBranches() error {
+	current, err := currentBranch()
 	if err != nil {
-		fmt.Println("Error reading HEAD:", err)
-		return
+		return err
 	}
-
-	headRef := strings.TrimSpace(string(headContent))
-	var currentBranch string
-	if strings.HasPrefix(headRef, "ref: ") {
-		currentBranch = strings.TrimPrefix(headRef, "ref: refs/heads/")
-	} else {
-		currentBranch = "detached"
-	}
-
-	branchesPath := filepath.Join(".mygitserver", "refs", "heads")
-	files, err := ioutil.ReadDir(branchesPath)
+	files, err := os.ReadDir(heads)
 	if err != nil {
-		fmt.Println("Error reading branches:", err)
-		return
+		return err
 	}
-
-	fmt.Println("Branches:")
 	for _, file := range files {
-		branchName := file.Name()
-		if branchName == currentBranch {
-			fmt.Printf("* %s\n", branchName)
-		} else {
-			fmt.Printf("  %s\n", branchName)
+		if !branchName.MatchString(file.Name()) {
+			continue
 		}
+		marker := " "
+		if file.Name() == current {
+			marker = "*"
+		}
+		fmt.Println(marker, file.Name())
 	}
+	return nil
 }
 
-func SwitchBranch(branchName string) {
-	branchPath := filepath.Join(".mygitserver", "refs", "heads", branchName)
-	if _, err := os.Stat(branchPath); os.IsNotExist(err) {
-		fmt.Printf("Branch '%s' does not exist.\n", branchName)
-		return
-	}
-
-	headContent := fmt.Sprintf("ref: refs/heads/%s", branchName)
-	err := ioutil.WriteFile(".mygitserver/HEAD", []byte(headContent), 0644)
+func requireCleanIndex() error {
+	pending, err := readIndex()
 	if err != nil {
-		fmt.Println("Error updating HEAD:", err)
-		return
+		return err
 	}
-
-	fmt.Printf("Switched to branch '%s'\n", branchName)
+	if len(pending) > 0 {
+		return fmt.Errorf("commit staged changes first")
+	}
+	return nil
 }
 
-func CreateBranch(branchName string) {
-	if branchName == "" {
-		fmt.Println("Branch name cannot be empty")
-		return
+// Checkout and merge move metadata only. Never overwrite working files.
+func SwitchBranch(name string) error {
+	if _, err := currentBranch(); err != nil {
+		return err
 	}
-
-	branchPath := filepath.Join(".mygitserver", "refs", "heads", branchName)
-	if _, err := os.Stat(branchPath); err == nil {
-		fmt.Printf("Branch '%s' already exists.\n", branchName)
-		return
+	if err := requireCleanIndex(); err != nil {
+		return err
 	}
-
-	headContent, err := ioutil.ReadFile(".mygitserver/HEAD")
+	id, err := branchTip(name)
 	if err != nil {
-		fmt.Println("Error reading HEAD:", err)
-		return
+		return err
 	}
-
-	headRef := strings.TrimSpace(string(headContent))
-	if strings.HasPrefix(headRef, "ref: ") {
-		currentBranch := strings.TrimPrefix(headRef, "ref: ")
-		currentBranchCommit, err := ioutil.ReadFile(filepath.Join(".mygitserver", currentBranch))
-		if err != nil {
-			fmt.Printf("Error reading current branch commit for %s: %v\n", currentBranch, err)
-			return
-		}
-		headRef = string(currentBranchCommit)
+	if _, err := readCommit(id); err != nil {
+		return err
 	}
+	if err := replace(headPath, []byte(headPrefix+name)); err != nil {
+		return err
+	}
+	fmt.Printf("Switched to %s (working files unchanged)\n", name)
+	return nil
+}
 
-	err = ioutil.WriteFile(branchPath, []byte(headRef), 0644)
+func CreateBranch(name string) error {
+	if !branchName.MatchString(name) {
+		return fmt.Errorf("invalid branch name %q", name)
+	}
+	_, id, _, err := currentCommit()
 	if err != nil {
-		fmt.Println("Error creating branch:", err)
-		return
+		return err
 	}
-
-	fmt.Printf("Branch '%s' created, pointing to commit %s\n", branchName, strings.TrimSpace(headRef))
+	path := filepath.Join(heads, name)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(id); err != nil {
+		f.Close()
+		os.Remove(path)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	fmt.Printf("Created branch %s\n", name)
+	return nil
 }

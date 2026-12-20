@@ -2,60 +2,59 @@ package core
 
 import (
 	"fmt"
-	"gitserver/internal/utils"
-	"io/ioutil"
 	"path/filepath"
-	"strings"
 )
 
-func MergeBranch(sourceBranch string) {
-	headContent, err := ioutil.ReadFile(".mygitserver/HEAD")
+// compare returns commits unique to each branch, newest first.
+func compare(current, other string) ([]entry, []entry, error) {
+	ours, err := history(current)
 	if err != nil {
-		fmt.Println("Error reading HEAD:", err)
-		return
+		return nil, nil, err
 	}
-
-	headRef := strings.TrimSpace(string(headContent))
-	if !strings.HasPrefix(headRef, "ref: ") {
-		fmt.Println("HEAD is not pointing to a branch")
-		return
-	}
-	currentBranch := strings.TrimPrefix(headRef, "ref: refs/heads/")
-
-	sourceBranchRef := filepath.Join(".mygitserver", "refs", "heads", sourceBranch)
-	sourceCommitHash, err := ioutil.ReadFile(sourceBranchRef)
+	theirs, err := history(other)
 	if err != nil {
-		fmt.Printf("Error reading commit for branch %s: %v\n", sourceBranch, err)
-		return
+		return nil, nil, err
 	}
-
-	currentBranchRef := filepath.Join(".mygitserver", "refs", "heads", currentBranch)
-	currentCommitHash, err := ioutil.ReadFile(currentBranchRef)
-	if err != nil {
-		fmt.Printf("Error reading commit for branch %s: %v\n", currentBranch, err)
-		return
+	i, j := len(ours), len(theirs)
+	for i > 0 && j > 0 && ours[i-1].ID == theirs[j-1].ID {
+		i--
+		j--
 	}
-
-	mergeCommitMessage := fmt.Sprintf("Merge branch '%s' into '%s'", sourceBranch, currentBranch)
-	newCommitHash := createMergeCommit(string(currentCommitHash), string(sourceCommitHash), mergeCommitMessage)
-
-	err = ioutil.WriteFile(currentBranchRef, []byte(newCommitHash), 0644)
-	if err != nil {
-		fmt.Println("Error updating current branch:", err)
-		return
-	}
-
-	fmt.Printf("Successfully merged branch '%s' into '%s'. New commit: %s\n", sourceBranch, currentBranch, newCommitHash)
+	return ours[:i], theirs[:j], nil
 }
 
-func createMergeCommit(parent1, parent2, message string) string {
-	commitContent := fmt.Sprintf("Parent 1: %s\nParent 2: %s\nMessage: %s", parent1, parent2, message)
-	newCommitHash := utils.GenerateHash(commitContent)
-
-	err := ioutil.WriteFile(filepath.Join(".mygitserver", "objects", newCommitHash), []byte(commitContent), 0644)
+func MergeBranch(source string) error {
+	current, err := currentBranch()
 	if err != nil {
-		fmt.Println("Error writing new merge commit:", err)
+		return err
 	}
-
-	return newCommitHash
+	if err := requireCleanIndex(); err != nil {
+		return err
+	}
+	ours, incoming, err := compare(current, source)
+	if err != nil {
+		return err
+	}
+	if len(incoming) == 0 {
+		fmt.Println("Already up to date")
+		return nil
+	}
+	if len(ours) > 0 {
+		return fmt.Errorf("cannot fast-forward: %s and %s have diverged", current, source)
+	}
+	id := incoming[0].ID
+	next, err := readCommit(id)
+	if err != nil {
+		return err
+	}
+	for _, blob := range next.Files {
+		if _, err := readObject(blob); err != nil {
+			return err
+		}
+	}
+	if err := replace(filepath.Join(heads, current), []byte(id)); err != nil {
+		return err
+	}
+	fmt.Printf("Fast-forwarded %s to %s (working files unchanged)\n", current, id)
+	return nil
 }
