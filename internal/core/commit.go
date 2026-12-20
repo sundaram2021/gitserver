@@ -72,6 +72,13 @@ func CommitChanges(message []string) error {
 		return fmt.Errorf("nothing staged")
 	}
 	for name, id := range pending {
+		if id == "" {
+			if head.Files[name] == "" {
+				return fmt.Errorf("unknown deletion %q", name)
+			}
+			delete(head.Files, name)
+			continue
+		}
 		if _, err := readObject(id); err != nil {
 			return err
 		}

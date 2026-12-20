@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // A remote is another initialized GitServer directory on a mounted filesystem.
@@ -76,10 +77,28 @@ func Push(path, branch string) error {
 	if branch == "" {
 		branch = current
 	}
-	peer, err := openPeer(path)
+	g, err := local.ancestry(id)
 	if err != nil {
 		return err
 	}
+	if strings.Contains(path, "://") {
+		if err := pushHTTPS(path, branch, id, g); err != nil {
+			return err
+		}
+	} else {
+		peer, err := openPeer(path)
+		if err != nil {
+			return err
+		}
+		if err := receivePush(local, peer, branch, id, g); err != nil {
+			return err
+		}
+	}
+	fmt.Printf("Pushed %s to %s at %s (remote working files unchanged)\n", current, branch, id)
+	return nil
+}
+
+func receivePush(src, peer repository, branch, id string, g graph) error {
 	release, err := peer.lock()
 	if err != nil {
 		return err
@@ -101,24 +120,21 @@ func Push(path, branch string) error {
 			return fmt.Errorf("remote HEAD points to a missing branch")
 		}
 	}
-	g, err := local.ancestry(id)
-	if err != nil {
-		return err
-	}
 	if !g.contains(old) {
 		return fmt.Errorf("push rejected: remote %s has commits missing locally, pull first", branch)
 	}
-	if err := copyHistory(local, peer, g); err != nil {
+	if err := copyHistory(src, peer, g); err != nil {
 		return err
 	}
 	if err := replace(peer.path(filepath.Join(heads, branch)), []byte(id)); err != nil {
 		return err
 	}
-	fmt.Printf("Pushed %s to %s at %s (remote working files unchanged)\n", current, branch, id)
 	return nil
 }
 
-func Pull(path, branch string) error {
+func Pull(path, branch string) error { return PullInto(path, branch, false) }
+
+func PullInto(path, branch string, worktree bool) error {
 	current, err := currentBranch()
 	if err != nil {
 		return err
@@ -128,6 +144,13 @@ func Pull(path, branch string) error {
 	}
 	if branch == "" {
 		branch = current
+	}
+	if strings.Contains(path, "://") {
+		incoming, err := pullHTTPS(path, branch)
+		if err != nil {
+			return err
+		}
+		return integrate(incoming, worktree)
 	}
 	peer, err := openPeer(path)
 	if err != nil {
@@ -146,5 +169,5 @@ func Pull(path, branch string) error {
 	if err := copyHistory(peer, local, g); err != nil {
 		return err
 	}
-	return integrate(id)
+	return integrate(id, worktree)
 }

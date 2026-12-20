@@ -38,6 +38,11 @@ func showChanges(includeUntracked bool) error {
 		}
 	}
 	for name, id := range pending {
+		if id == "" {
+			changes = append(changes, "deleted   "+name)
+			delete(head.Files, name)
+			continue
+		}
 		changes = append(changes, "staged    "+name)
 		head.Files[name] = id
 	}

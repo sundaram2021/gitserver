@@ -96,7 +96,9 @@ func (s *mergeState) save() error {
 	return replace(mergePath, data)
 }
 
-func MergeBranch(source string) error {
+func MergeBranch(source string) error { return Merge(source, false) }
+
+func Merge(source string, worktree bool) error {
 	if _, err := currentBranch(); err != nil {
 		return err
 	}
@@ -104,10 +106,10 @@ func MergeBranch(source string) error {
 	if err != nil {
 		return err
 	}
-	return integrate(incoming)
+	return integrate(incoming, worktree)
 }
 
-func integrate(incoming string) error {
+func integrate(incoming string, worktree bool) error {
 	current, original, ours, err := currentCommit()
 	if err != nil {
 		return err
@@ -135,10 +137,10 @@ func integrate(incoming string) error {
 		return err
 	}
 	if right.contains(original) {
-		if err := replace(filepath.Join(heads, current), []byte(incoming)); err != nil {
+		if err := publish(filepath.Join(heads, current), incoming, theirs.Files, worktree); err != nil {
 			return err
 		}
-		fmt.Printf("Fast-forwarded %s to %s (working files unchanged)\n", current, incoming)
+		fmt.Printf("Fast-forwarded %s to %s (%s)\n", current, incoming, worktreeNote(worktree))
 		return nil
 	}
 	base, err := mergeBase(left, right)
@@ -171,7 +173,7 @@ func integrate(incoming string) error {
 		}
 		return fmt.Errorf("merge conflicts in %q; inspect with show --conflict, then resolve and run merge --continue", s.unresolved())
 	}
-	return s.finish()
+	return s.finish(worktree)
 }
 
 func verifySnapshot(files tree) error {
@@ -214,7 +216,7 @@ func mergeFile(base, ours, theirs string) (string, error) {
 	return writeObject(data)
 }
 
-func (s *mergeState) finish() error {
+func (s *mergeState) finish(worktree bool) error {
 	if names := s.unresolved(); len(names) > 0 {
 		return fmt.Errorf("unresolved paths: %q", names)
 	}
@@ -230,14 +232,16 @@ func (s *mergeState) finish() error {
 	if err != nil {
 		return err
 	}
-	if err := replace(filepath.Join(heads, s.Branch), []byte(id)); err != nil {
+	if err := publish(filepath.Join(heads, s.Branch), id, s.Files, worktree); err != nil {
 		return err
 	}
-	fmt.Printf("Merged into %s at %s (working files unchanged)\n", s.Branch, id)
+	fmt.Printf("Merged into %s at %s (%s)\n", s.Branch, id, worktreeNote(worktree))
 	return nil
 }
 
-func ContinueMerge() error {
+func ContinueMerge() error { return FinishMerge(false) }
+
+func FinishMerge(worktree bool) error {
 	s, err := activeMerge()
 	if err != nil {
 		return err
@@ -264,7 +268,7 @@ func ContinueMerge() error {
 	if base != s.Base {
 		return fmt.Errorf("merge base changed during conflict resolution")
 	}
-	if err := s.finish(); err != nil {
+	if err := s.finish(worktree); err != nil {
 		return err
 	}
 	return os.Remove(mergePath)

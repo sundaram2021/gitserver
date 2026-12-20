@@ -44,8 +44,9 @@ func (r repository) requireCleanIndex() error {
 	return nil
 }
 
-// Checkout and merge move metadata only. Never overwrite working files.
-func SwitchBranch(name string) error {
+func SwitchBranch(name string) error { return Checkout(name, false) }
+
+func Checkout(name string, worktree bool) error {
 	if _, err := currentBranch(); err != nil {
 		return err
 	}
@@ -56,13 +57,14 @@ func SwitchBranch(name string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := readCommit(id); err != nil {
+	next, err := readCommit(id)
+	if err != nil {
 		return err
 	}
-	if err := replace(headPath, []byte(headPrefix+name)); err != nil {
+	if err := publish(headPath, headPrefix+name, next.Files, worktree); err != nil {
 		return err
 	}
-	fmt.Printf("Switched to %s (working files unchanged)\n", name)
+	fmt.Printf("Switched to %s (%s)\n", name, worktreeNote(worktree))
 	return nil
 }
 

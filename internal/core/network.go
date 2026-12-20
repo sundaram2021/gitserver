@@ -1,0 +1,304 @@
+package core
+
+import (
+	"bytes"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"time"
+
+	"gitserver/internal/utils"
+)
+
+// The first wire format exchanges full, bounded snapshots of reachable
+// history. Authenticated clients have read/write access to one repository.
+const (
+	maxWire    = 16 << 20
+	maxRaw     = 8 << 20
+	maxObjects = 8192
+)
+
+type pack struct {
+	Branch  string            `json:"branch"`
+	Tip     string            `json:"tip,omitempty"`
+	Objects map[string][]byte `json:"objects,omitempty"`
+}
+
+func makePack(branch, id string, g graph) (pack, error) {
+	p := pack{Branch: branch, Tip: id, Objects: make(map[string][]byte)}
+	size := 0
+	add := func(id string) error {
+		if _, ok := p.Objects[id]; ok {
+			return nil
+		}
+		if len(p.Objects) >= maxObjects {
+			return fmt.Errorf("too many objects for HTTPS transfer")
+		}
+		info, err := os.Lstat(filepath.Join(objects, id))
+		if err != nil {
+			return err
+		}
+		if info.Size() > int64(maxRaw-size) {
+			return fmt.Errorf("history exceeds HTTPS transfer limit")
+		}
+		b, err := readObject(id)
+		if err != nil {
+			return err
+		}
+		size += len(b)
+		p.Objects[id] = b
+		return nil
+	}
+	for id, c := range g.commits {
+		if err := add(id); err != nil {
+			return pack{}, err
+		}
+		for _, blob := range c.Files {
+			if err := add(blob); err != nil {
+				return pack{}, err
+			}
+		}
+	}
+	return p, nil
+}
+
+// Quarantine received objects. No incoming path is used as a disk path.
+// Reconstruct the graph from this pack alone so it cannot name arbitrary
+// preexisting local objects that the sender has never provided.
+func (p pack) importInto(push bool) error {
+	if !branchName.MatchString(p.Branch) || len(p.Objects) > maxObjects {
+		return fmt.Errorf("invalid pack")
+	}
+	if p.Tip == "" && !push && len(p.Objects) == 0 {
+		return nil
+	}
+	if !objectID.MatchString(p.Tip) {
+		return fmt.Errorf("invalid remote tip")
+	}
+	root, err := os.MkdirTemp(store, "incoming-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(root)
+	src := repository(root)
+	if err := os.MkdirAll(src.path(objects), 0700); err != nil {
+		return err
+	}
+	size := 0
+	for id, data := range p.Objects {
+		size += len(data)
+		if size > maxRaw || !objectID.MatchString(id) || utils.GenerateHash(string(data)) != id {
+			return fmt.Errorf("invalid or oversized object pack")
+		}
+		if err := os.WriteFile(src.path(filepath.Join(objects, id)), data, 0600); err != nil {
+			return err
+		}
+	}
+	g, err := src.ancestry(p.Tip)
+	if err != nil {
+		return err
+	}
+	for _, c := range g.commits {
+		for _, blob := range c.Files {
+			if _, ok := p.Objects[blob]; !ok {
+				return fmt.Errorf("missing remote file object")
+			}
+		}
+	}
+	if push {
+		return receivePush(src, local, p.Branch, p.Tip, g)
+	}
+	return copyHistory(src, local, g)
+}
+
+func tlsIdentity(server bool) (*tls.Config, error) {
+	ca, cert, key := os.Getenv("GITSERVER_CA"), os.Getenv("GITSERVER_CERT"), os.Getenv("GITSERVER_KEY")
+	if ca == "" || cert == "" || key == "" {
+		return nil, fmt.Errorf("set GITSERVER_CA, GITSERVER_CERT and GITSERVER_KEY to PEM file paths")
+	}
+	pem, err := os.ReadFile(ca)
+	if err != nil {
+		return nil, err
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(pem) {
+		return nil, fmt.Errorf("invalid CA bundle")
+	}
+	identity, err := tls.LoadX509KeyPair(cert, key)
+	if err != nil {
+		return nil, err
+	}
+	cfg := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{identity}}
+	if server {
+		cfg.ClientAuth = tls.RequireAndVerifyClientCert
+		cfg.ClientCAs = roots
+	} else {
+		cfg.RootCAs = roots
+	}
+	return cfg, nil
+}
+
+func receive(r io.Reader) (pack, error) {
+	var p pack
+	d := json.NewDecoder(r)
+	d.DisallowUnknownFields()
+	if err := d.Decode(&p); err != nil {
+		return pack{}, err
+	}
+	if d.Decode(new(any)) != io.EOF || !branchName.MatchString(p.Branch) {
+		return pack{}, fmt.Errorf("invalid transfer")
+	}
+	return p, nil
+}
+
+func exchange(address, action string, p pack) (pack, error) {
+	u, err := url.Parse(address)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return pack{}, fmt.Errorf("network remote must be https://host[:port]")
+	}
+	if !branchName.MatchString(p.Branch) {
+		return pack{}, fmt.Errorf("invalid branch")
+	}
+	cfg, err := tlsIdentity(false)
+	if err != nil {
+		return pack{}, err
+	}
+	client := &http.Client{
+		Transport:     &http.Transport{TLSClientConfig: cfg, DisableCompression: true},
+		Timeout:       45 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	defer client.CloseIdleConnections()
+	data, err := json.Marshal(p)
+	if err != nil {
+		return pack{}, err
+	}
+	u.Path = "/v1/" + action
+	resp, err := client.Post(u.String(), "application/json", bytes.NewReader(data))
+	if err != nil {
+		return pack{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusConflict {
+		return pack{}, fmt.Errorf("push rejected: check the remote branch, pending changes and lock, then pull first")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return pack{}, fmt.Errorf("remote refused %s: %s", action, resp.Status)
+	}
+	result, err := receive(http.MaxBytesReader(nil, resp.Body, maxWire))
+	if err != nil {
+		return pack{}, err
+	}
+	if result.Branch != p.Branch {
+		return pack{}, fmt.Errorf("response branch mismatch")
+	}
+	return result, nil
+}
+
+func pushHTTPS(address, branch, id string, g graph) error {
+	p, err := makePack(branch, id, g)
+	if err != nil {
+		return err
+	}
+	reply, err := exchange(address, "push", p)
+	if err != nil {
+		return err
+	}
+	if reply.Tip != id {
+		return fmt.Errorf("unexpected remote receipt")
+	}
+	return nil
+}
+
+func pullHTTPS(address, branch string) (string, error) {
+	p, err := exchange(address, "pull", pack{Branch: branch})
+	if err != nil {
+		return "", err
+	}
+	if err := p.importInto(false); err != nil {
+		return "", err
+	}
+	return p.Tip, nil
+}
+
+func handleSync(w http.ResponseWriter, r *http.Request) {
+	if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 {
+		http.Error(w, "certificate required", http.StatusUnauthorized)
+		return
+	}
+	if r.Method != http.MethodPost || (r.URL.Path != "/v1/push" && r.URL.Path != "/v1/pull") {
+		http.NotFound(w, r)
+		return
+	}
+	p, err := receive(http.MaxBytesReader(w, r.Body, maxWire))
+	if err != nil {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+	if _, err := currentBranch(); err != nil {
+		http.Error(w, "repository unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	var reply pack
+	if r.URL.Path == "/v1/push" {
+		if err := p.importInto(true); err != nil {
+			http.Error(w, "push rejected", http.StatusConflict)
+			return
+		}
+		reply = pack{Branch: p.Branch, Tip: p.Tip}
+	} else {
+		id, err := branchTip(p.Branch)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		g, err := local.ancestry(id)
+		if err != nil {
+			http.Error(w, "history unavailable", http.StatusInternalServerError)
+			return
+		}
+		reply, err = makePack(p.Branch, id, g)
+		if err != nil {
+			http.Error(w, "pack unavailable", http.StatusUnprocessableEntity)
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(reply)
+}
+
+func Serve(address string) error {
+	if _, err := currentBranch(); err != nil {
+		return err
+	}
+	cfg, err := tlsIdentity(true)
+	if err != nil {
+		return err
+	}
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	// Bound concurrent in-memory packs. A busy peer may retry.
+	slots := make(chan struct{}, 2)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+			handleSync(w, r)
+		default:
+			http.Error(w, "busy", http.StatusServiceUnavailable)
+		}
+	})
+	server := &http.Server{TLSConfig: cfg, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 45 * time.Second, IdleTimeout: 15 * time.Second, MaxHeaderBytes: 16 << 10}
+	fmt.Printf("https://%s\n", listener.Addr())
+	return server.ServeTLS(listener, "", "")
+}

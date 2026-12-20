@@ -57,7 +57,15 @@ func (r repository) readIndex() (tree, error) {
 	if err := json.Unmarshal(data, &files); err != nil {
 		return nil, err
 	}
-	return files, files.validate()
+	if files == nil {
+		return nil, fmt.Errorf("missing index")
+	}
+	for name, id := range files {
+		if !validFile(name) || (id != "" && !objectID.MatchString(id)) {
+			return nil, fmt.Errorf("invalid index entry %q", name)
+		}
+	}
+	return files, nil
 }
 
 func readWorkingFile(name string) ([]byte, error) {
@@ -109,8 +117,42 @@ func AddFile(paths []string) error {
 			pending[name] = id
 		}
 	}
+	return writeIndex(head, pending)
+}
+
+// Remove stages a tombstone. It does not remove anything from the worktree.
+func Remove(paths []string) error {
+	_, _, head, err := currentCommit()
+	if err != nil {
+		return err
+	}
+	if err := local.requireNoMerge(); err != nil {
+		return err
+	}
+	pending, err := readIndex()
+	if err != nil {
+		return err
+	}
+	for _, name := range paths {
+		name = filepath.Clean(name)
+		if !validFile(name) || head.Files[name] == "" {
+			return fmt.Errorf("%q is not tracked", name)
+		}
+		if pending[name] != "" {
+			return fmt.Errorf("refusing to discard staged changes to %q", name)
+		}
+		pending[name] = ""
+	}
+	return writeIndex(head, pending)
+}
+
+func writeIndex(head commit, pending tree) error {
 	for name, id := range pending {
-		head.Files[name] = id
+		if id == "" {
+			delete(head.Files, name)
+		} else {
+			head.Files[name] = id
+		}
 	}
 	if err := head.Files.validate(); err != nil {
 		return err
