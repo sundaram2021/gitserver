@@ -93,6 +93,10 @@ func replace(path string, data []byte) error {
 		f.Close()
 		return err
 	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
 	if err := f.Close(); err != nil {
 		return err
 	}
@@ -169,16 +173,26 @@ func (r repository) readObject(id string) ([]byte, error) {
 func LockWrites() (func(), error) { return local.lock() }
 
 func (r repository) lock() (func(), error) {
+	release, err := r.acquire()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := os.Lstat(r.path(worktreeJournal)); !os.IsNotExist(err) {
+		release()
+		return nil, fmt.Errorf("pending worktree transaction in %q, run mygitserver recover there first", r)
+	}
+	return release, nil
+}
+
+func (r repository) acquire() (func(), error) {
 	if _, err := r.currentBranch(); err != nil {
 		return nil, err
 	}
-	path := r.path(store + "/write.lock")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
-	if err != nil {
-		return nil, fmt.Errorf("cannot acquire repository lock: %w", err)
+	// Also respect an older CLI's exclusive lock file.
+	if _, err := os.Lstat(r.path(store + "/write.lock")); !os.IsNotExist(err) {
+		return nil, fmt.Errorf("repository lock file present or unreadable")
 	}
-	f.Close()
-	return func() { os.Remove(path) }, nil
+	return acquireWriter(r.path(store))
 }
 
 // CreateProfile keeps optional profiling output out of repository metadata.

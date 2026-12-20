@@ -36,12 +36,12 @@ func parseGitCommit(data []byte) (nativeCommit, error) {
 		key, value, _ := strings.Cut(line, " ")
 		switch key {
 		case "tree":
-			if i != 0 || !objectID.MatchString(value) {
+			if i != 0 || !gitObjectID.MatchString(value) {
 				return n, fmt.Errorf("invalid Git tree")
 			}
 			n.tree = value
 		case "parent":
-			if i != len(n.parents)+1 || len(n.parents) == 2 || !objectID.MatchString(value) || slices.Contains(n.parents, value) {
+			if i != len(n.parents)+1 || len(n.parents) == 2 || len(value) != len(n.tree) || !gitObjectID.MatchString(value) || slices.Contains(n.parents, value) {
 				return n, fmt.Errorf("expected at most two distinct Git parents")
 			}
 			n.parents = append(n.parents, value)
@@ -94,7 +94,7 @@ func (r *gitReader) snapshot(id string, c *commit) error {
 		meta, raw, sep := bytes.Cut(item, []byte{'\t'})
 		parts := strings.Fields(string(meta))
 		path := filepath.FromSlash(string(raw))
-		if !ok || !sep || !validFile(path) || c.Files[path] != "" || len(parts) != 3 || !objectID.MatchString(parts[2]) {
+		if !ok || !sep || !validFile(path) || c.Files[path] != "" || len(parts) != 3 || !r.validID(parts[2]) {
 			return fmt.Errorf("invalid Git tree entry %q", path)
 		}
 		delete(emptyDirs, filepath.Dir(path))
@@ -181,7 +181,7 @@ func ImportGit(path, branch string, worktree bool) error {
 	if err != nil {
 		return err
 	}
-	data, err := g.command(nil, (gitCommitLimit+1)*41, "rev-list", "--reverse", "--topo-order", "--max-count="+strconv.Itoa(gitCommitLimit+1), tip)
+	data, err := g.command(nil, (gitCommitLimit+1)*(g.idWidth+1), "rev-list", "--reverse", "--topo-order", "--max-count="+strconv.Itoa(gitCommitLimit+1), tip)
 	if err != nil {
 		return err
 	}
@@ -191,7 +191,7 @@ func ImportGit(path, branch string, worktree bool) error {
 	}
 	r := gitReader{gitRepo: g, blobs: map[string]string{}, commits: map[string]string{}, budget: gitImportLimit}
 	for _, id := range ids {
-		if !objectID.MatchString(id) {
+		if !g.validID(id) {
 			return fmt.Errorf("invalid Git commit ID")
 		}
 		if err := r.importCommit(id); err != nil {

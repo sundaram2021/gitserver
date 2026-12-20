@@ -75,7 +75,7 @@ func worktreePlan(old, next tree, stage string) ([]fileUpdate, error) {
 	}
 	sort.Strings(names)
 	var updates []fileUpdate
-	for i, name := range names {
+	for _, name := range names {
 		if err := checkParents(name, false); err != nil {
 			return nil, err
 		}
@@ -92,7 +92,7 @@ func worktreePlan(old, next tree, stage string) ([]fileUpdate, error) {
 		if have != old[name] {
 			return nil, fmt.Errorf("refusing to overwrite local changes or untracked file %q", name)
 		}
-		u := fileUpdate{name: name, before: old[name], after: next[name], backup: filepath.Join(stage, fmt.Sprintf("old-%d", i)), prepared: filepath.Join(stage, fmt.Sprintf("new-%d", i))}
+		u := planUpdate(stage, len(updates), change{name, old[name], next[name]})
 		if u.after != "" {
 			data, err := readObject(u.after)
 			if err != nil {
@@ -147,6 +147,14 @@ func (u *fileUpdate) rollback() error {
 		return err
 	}
 	if u.installed {
+		installed, err := os.Lstat(u.name)
+		if err != nil {
+			return err
+		}
+		prepared, err := os.Lstat(u.prepared)
+		if err != nil || !os.SameFile(prepared, installed) {
+			return fmt.Errorf("local replacement while rolling back %q", u.name)
+		}
 		data, err := readRegular(u.name)
 		if err != nil || utils.GenerateHash(string(data)) != u.after {
 			return fmt.Errorf("local change while rolling back %q", u.name)
@@ -179,6 +187,7 @@ func publish(ref, value string, next tree, worktree bool) (err error) {
 		return err
 	}
 	var updates []fileUpdate
+	journaled := false
 	defer func() {
 		if err != nil {
 			var undo error
@@ -190,11 +199,23 @@ func publish(ref, value string, next tree, worktree bool) (err error) {
 				return
 			}
 		}
+		if journaled {
+			if cleanupErr := os.Remove(worktreeJournal); cleanupErr != nil {
+				fmt.Fprintln(os.Stderr, "Worktree cleanup pending, run mygitserver recover:", cleanupErr)
+				return
+			}
+		}
 		os.RemoveAll(stage)
 	}()
 	updates, err = worktreePlan(current.Files, next, stage)
 	if err != nil {
 		return err
+	}
+	if len(updates) > 0 {
+		if err := startTransaction(stage, ref, value, updates); err != nil {
+			return err
+		}
+		journaled = true
 	}
 	for i := range updates {
 		if err := updates[i].install(); err != nil {

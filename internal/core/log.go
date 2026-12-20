@@ -18,9 +18,9 @@ type graph struct {
 
 // Visit both parents, including commits reachable exclusively via a merge.
 // Iterative post-order traversal avoids recursion on long histories.
-func (r repository) ancestry(tip string) (graph, error) {
+func (r repository) ancestry(tips ...string) (graph, error) {
 	g := graph{commits: make(map[string]commit)}
-	stack := []string{tip}
+	stack := append([]string(nil), tips...)
 	seen := map[string]bool{"": true}
 	for len(stack) > 0 {
 		id := stack[len(stack)-1]

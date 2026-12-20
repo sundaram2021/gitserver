@@ -24,7 +24,7 @@ import (
 
 // Test-only CA, distinct client and server keys, short validity and loopback
 // SAN. No credential leaves the temporary directory.
-func identities(t *testing.T) (server, client []string, roots *x509.CertPool) {
+func identities(t *testing.T) (server, client, reader []string, roots *x509.CertPool) {
 	t.Helper()
 	dir := t.TempDir()
 	save := func(name, kind string, data []byte) string {
@@ -52,12 +52,14 @@ func identities(t *testing.T) (server, client []string, roots *x509.CertPool) {
 	}
 	roots = x509.NewCertPool()
 	roots.AddCert(ca)
+	var serial int64 = 10
 	issue := func(name string, usage x509.ExtKeyUsage) []string {
 		pub, key, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
 			t.Fatal(err)
 		}
-		cert := &x509.Certificate{SerialNumber: big.NewInt(int64(usage) + 10), Subject: pkix.Name{CommonName: name}, NotBefore: ca.NotBefore, NotAfter: ca.NotAfter, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{usage}, IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}}
+		serial++
+		cert := &x509.Certificate{SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: name}, NotBefore: ca.NotBefore, NotAfter: ca.NotAfter, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{usage}, IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}}
 		der, err := x509.CreateCertificate(rand.Reader, cert, ca, pub, caKey)
 		if err != nil {
 			t.Fatal(err)
@@ -68,12 +70,13 @@ func identities(t *testing.T) (server, client []string, roots *x509.CertPool) {
 		}
 		return []string{"GITSERVER_CA=" + caPath, "GITSERVER_CERT=" + save(name+".pem", "CERTIFICATE", der), "GITSERVER_KEY=" + save(name+".key", "PRIVATE KEY", keyDER)}
 	}
-	return issue("server", x509.ExtKeyUsageServerAuth), issue("client", x509.ExtKeyUsageClientAuth), roots
+	return issue("server", x509.ExtKeyUsageServerAuth), issue("client", x509.ExtKeyUsageClientAuth), issue("reader", x509.ExtKeyUsageClientAuth), roots
 }
 
 var raceCLI bool
 
-func TestHTTPSExchange(t *testing.T) {
+func buildCLI(t *testing.T) string {
+	t.Helper()
 	bin := filepath.Join(t.TempDir(), "mygitserver.exe")
 	build := []string{"build"}
 	if raceCLI {
@@ -84,27 +87,36 @@ func TestHTTPSExchange(t *testing.T) {
 	if out, err := exec.Command(filepath.Join(runtime.GOROOT(), "bin", "go"), build...).CombinedOutput(); err != nil {
 		t.Fatalf("build: %v: %s", err, out)
 	}
-	server, client, roots := identities(t)
+	return bin
+}
+
+func TestHTTPSExchange(t *testing.T) {
+	bin := buildCLI(t)
+	server, client, reader, roots := identities(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	a, b, c := t.TempDir(), t.TempDir(), t.TempDir()
-	run := func(dir string, success bool, args ...string) string {
+	runAs := func(identity []string, dir string, success bool, args ...string) string {
 		t.Helper()
 		cmd := exec.CommandContext(ctx, bin, args...)
 		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), client...)
+		cmd.Env = append(os.Environ(), identity...)
 		out, err := cmd.CombinedOutput()
 		if (err == nil) != success {
 			t.Fatalf("%v: %s (%v)", args, out, err)
 		}
 		return string(out)
 	}
+	run := func(dir string, success bool, args ...string) string {
+		t.Helper()
+		return runAs(client, dir, success, args...)
+	}
 	for _, dir := range []string{a, b, c} {
 		run(dir, true, "init")
 	}
 	serve := exec.CommandContext(ctx, bin, "serve", "127.0.0.1:0")
 	serve.Dir = b
-	serve.Env = append(os.Environ(), server...)
+	serve.Env = append(append(os.Environ(), server...), "GITSERVER_WRITER_CERT="+strings.TrimPrefix(client[1], "GITSERVER_CERT="))
 	stdout, err := serve.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -138,8 +150,9 @@ func TestHTTPSExchange(t *testing.T) {
 	}
 	save(a, "one")
 	run(a, false, "push", strings.Replace(url, "https:", "http:", 1))
+	runAs(reader, a, false, "push", url)
 	run(a, true, "push", url)
-	run(c, true, "pull", "--worktree", url)
+	runAs(reader, c, true, "pull", "--worktree", url)
 	if data, err := os.ReadFile(filepath.Join(c, "a")); err != nil || string(data) != "one" {
 		t.Fatal("initial worktree pull failed", err)
 	}
@@ -159,8 +172,9 @@ func TestHTTPSExchange(t *testing.T) {
 	}
 	run(a, true, "rm", "a")
 	run(a, true, "commit", "-m", "remove")
+	runAs(reader, a, false, "push", url)
 	run(a, true, "push", url)
-	run(c, true, "pull", "--worktree", url)
+	runAs(reader, c, true, "pull", "--worktree", url)
 	if _, err := os.Stat(filepath.Join(c, "a")); !os.IsNotExist(err) {
 		t.Fatal("clean tracked deletion was not applied")
 	}

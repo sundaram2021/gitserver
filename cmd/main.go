@@ -26,8 +26,10 @@ Record and inspect
   rm <files...>              Stage deletions and keep files on disk
   commit -m <message>        Record the staged snapshot
   status | diff | log        Inspect paths and history
-  show [--conflict] <file>   Read a committed file or inspect a conflict
+  show [--conflict|--base|--ours|--theirs|--merged] <file>
   export <file>              Restore a missing file
+  recover                    Recover an interrupted --worktree update
+  fsck                       Verify references, history and staged files
 
 Branches and integration
   branch [name]              List or create branches
@@ -38,13 +40,14 @@ Branches and integration
   rebase [--worktree] --apply <branch>
 
 GitServer peers
-  serve [host:port]          Serve over mutual TLS
+  serve [--read-only] [host:port]   Serve over mutual TLS
   push <path-or-https-url> [branch]
   pull [--worktree] <path-or-https-url> [branch]
 
 Native Git
   git-import [--worktree] <git-path> [branch]
   git-export <bare-git-path> [branch]
+  git-serve <bare-git-path> [host:port]  Serve Git over mutual TLS (read-only by default)
 
 Use --worktree to apply changed files on disk. Without it only history moves.`
 
@@ -121,17 +124,40 @@ func run(args []string) error {
 		defer release()
 	}
 	switch args[0] {
+	case "fsck":
+		if len(args) != 1 {
+			return fmt.Errorf("usage: mygitserver fsck")
+		}
+		return core.CheckRepository()
+	case "recover":
+		if len(args) != 1 {
+			return fmt.Errorf("usage: mygitserver recover")
+		}
+		return core.RecoverWorktree()
 	case "init":
 		return core.InitializeRepository()
+	case "git-serve":
+		if len(args) < 2 || len(args) > 3 {
+			return fmt.Errorf("usage: mygitserver git-serve <bare-git-path> [host:port]")
+		}
+		addr := "127.0.0.1:9443"
+		if len(args) == 3 {
+			addr = args[2]
+		}
+		return core.ServeGit(args[1], addr)
 	case "serve":
+		readOnly := len(args) > 1 && args[1] == "--read-only"
+		if readOnly {
+			args = args[1:]
+		}
 		if len(args) > 2 {
-			return fmt.Errorf("usage: mygitserver serve [address:port]")
+			return fmt.Errorf("usage: mygitserver serve [--read-only] [address:port]")
 		}
 		addr := "127.0.0.1:8443"
 		if len(args) == 2 {
 			addr = args[1]
 		}
-		return core.Serve(addr)
+		return core.ServePeer(addr, readOnly)
 	case "rm":
 		if len(args) < 2 {
 			return fmt.Errorf("usage: mygitserver rm <files...>")

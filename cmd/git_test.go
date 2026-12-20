@@ -4,7 +4,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
@@ -15,15 +14,14 @@ func TestNativeGitBridge(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("Git CLI unavailable")
 	}
+	for _, format := range []string{"sha1", "sha256"} {
+		t.Run(format, func(t *testing.T) { testNativeGitBridge(t, format) })
+	}
+}
+
+func testNativeGitBridge(t *testing.T, format string) {
 	root := t.TempDir()
-	bin := filepath.Join(root, "mygitserver.exe")
-	build := []string{"build"}
-	if raceCLI {
-		build = append(build, "-race")
-	}
-	if out, err := exec.Command(filepath.Join(runtime.GOROOT(), "bin", "go"), append(build, "-o", bin, ".")...).CombinedOutput(); err != nil {
-		t.Fatalf("build: %v: %s", err, out)
-	}
+	bin := buildCLI(t)
 	var env []string
 	for _, item := range os.Environ() {
 		if !strings.HasPrefix(strings.ToUpper(item), "GIT_") {
@@ -69,8 +67,8 @@ func TestNativeGitBridge(t *testing.T) {
 		return string(b)
 	}
 
-	git(source, "init", "-b", "main", "--object-format=sha1")
-	git(exchange, "init", "--bare", "-b", "main", "--object-format=sha1")
+	git(source, "init", "-b", "main", "--object-format="+format)
+	git(exchange, "init", "--bare", "-b", "main", "--object-format="+format)
 	const nested = "x/y/z/hello world"
 	const binary = "\x00hello\n\xff\t"
 	save(source, nested, binary)
@@ -112,6 +110,14 @@ func TestNativeGitBridge(t *testing.T) {
 		t.Fatal("Git merge or parent IDs changed on round trip")
 	}
 	git(exchange, "fsck", "--strict")
+	if format == "sha256" {
+		other := t.TempDir()
+		git(other, "init", "--bare", "-b", "main", "--object-format=sha1")
+		if !strings.Contains(reject("git-export", other), "same Git object format") {
+			t.Error("expected format mismatch to be reported")
+		}
+		call(other, false, "git", "show-ref", "--verify", "refs/heads/main")
+	}
 	run("git-export", exchange, "test/review")
 	if git(exchange, "rev-parse", "test/review") != original {
 		t.Fatal("named branch missing")

@@ -36,7 +36,7 @@ func (g gitRepo) storeGit(data []byte, args ...string) (string, error) {
 		return "", err
 	}
 	id := strings.TrimSpace(string(result))
-	if !objectID.MatchString(id) {
+	if !g.validID(id) {
 		return "", fmt.Errorf("unexpected Git object ID")
 	}
 	return id, nil
@@ -120,6 +120,9 @@ func (w *gitWriter) storeCommit(c commit) (string, error) {
 		data = gitCommitBytes(treeID, parents, c.Timestamp, c.Message)
 	} else {
 		n, err := parseGitCommit(data)
+		if err == nil && len(n.tree) != w.idWidth {
+			return "", fmt.Errorf("use the same Git object format as the imported history")
+		}
 		if err != nil || n.tree != treeID || !slices.Equal(n.parents, parents) || !n.date.Equal(c.Timestamp) || n.message != c.Message {
 			return "", fmt.Errorf("imported Git metadata does not match snapshot or parents")
 		}
@@ -150,7 +153,7 @@ func ExportGit(path, branch string) error {
 		return err
 	}
 	w := gitWriter{gitRepo: g, blobs: map[string]string{}, commits: map[string]string{}}
-	fastForward := old == strings.Repeat("0", 40)
+	fastForward := old == strings.Repeat("0", g.idWidth)
 	slices.Reverse(history.order)
 	for _, localID := range history.order {
 		native, err := w.storeCommit(history.commits[localID])

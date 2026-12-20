@@ -2,23 +2,27 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"gitserver/internal/utils"
 )
 
 // The first wire format exchanges full, bounded snapshots of reachable
-// history. Authenticated clients have read/write access to one repository.
+// history. The serving policy determines which trusted clients may push.
 const (
 	maxWire    = 16 << 20
 	maxRaw     = 8 << 20
@@ -228,13 +232,39 @@ func pullHTTPS(address, branch string) (string, error) {
 	return p.Tip, nil
 }
 
-func handleSync(w http.ResponseWriter, r *http.Request) {
-	if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 {
+// Pin a single leaf in addition to the verified client CA. Never use a
+// client-provided name or protocol header for write authorization.
+func writerCertificate() (*x509.Certificate, error) {
+	path := os.Getenv("GITSERVER_WRITER_CERT")
+	if path == "" {
+		return nil, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	block, rest := pem.Decode(data)
+	if block == nil || block.Type != "CERTIFICATE" || len(bytes.TrimSpace(rest)) != 0 {
+		return nil, fmt.Errorf("GITSERVER_WRITER_CERT must contain a single PEM client certificate")
+	}
+	writer, err := x509.ParseCertificate(block.Bytes)
+	if err != nil || writer.IsCA {
+		return nil, fmt.Errorf("GITSERVER_WRITER_CERT must name a client leaf certificate")
+	}
+	return writer, nil
+}
+
+func handleSync(w http.ResponseWriter, r *http.Request, writer *x509.Certificate, readOnly bool) {
+	if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.PeerCertificates) == 0 {
 		http.Error(w, "certificate required", http.StatusUnauthorized)
 		return
 	}
 	if r.Method != http.MethodPost || (r.URL.Path != "/v1/push" && r.URL.Path != "/v1/pull") {
 		http.NotFound(w, r)
+		return
+	}
+	if r.URL.Path == "/v1/push" && (readOnly || (writer != nil && !writer.Equal(r.TLS.PeerCertificates[0]))) {
+		http.Error(w, "read-only client", http.StatusForbidden)
 		return
 	}
 	p, err := receive(http.MaxBytesReader(w, r.Body, maxWire))
@@ -274,7 +304,13 @@ func handleSync(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(reply)
 }
 
-func Serve(address string) error {
+func Serve(address string) error { return ServePeer(address, false) }
+
+func ServePeer(address string, readOnly bool) error {
+	writer, err := writerCertificate()
+	if err != nil {
+		return err
+	}
 	if _, err := currentBranch(); err != nil {
 		return err
 	}
@@ -282,23 +318,43 @@ func Serve(address string) error {
 	if err != nil {
 		return err
 	}
-	listener, err := net.Listen("tcp", address)
-	if err != nil {
-		return err
-	}
-	defer listener.Close()
 	// Bound concurrent in-memory packs. A busy peer may retry.
 	slots := make(chan struct{}, 2)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case slots <- struct{}{}:
 			defer func() { <-slots }()
-			handleSync(w, r)
+			handleSync(w, r, writer, readOnly)
 		default:
 			http.Error(w, "busy", http.StatusServiceUnavailable)
 		}
 	})
-	server := &http.Server{TLSConfig: cfg, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 45 * time.Second, IdleTimeout: 15 * time.Second, MaxHeaderBytes: 16 << 10}
-	fmt.Printf("https://%s\n", listener.Addr())
-	return server.ServeTLS(listener, "", "")
+	return serveMTLS(address, "", cfg, handler, 30*time.Second, 45*time.Second)
+}
+
+func serveMTLS(address, suffix string, cfg *tls.Config, handler http.Handler, read, write time.Duration) error {
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	server := &http.Server{TLSConfig: cfg, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: read, WriteTimeout: write, IdleTimeout: 15 * time.Second, MaxHeaderBytes: 16 << 10}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	done := make(chan error, 1)
+	fmt.Printf("https://%s%s\n", listener.Addr(), suffix)
+	go func() { done <- server.ServeTLS(listener, "", "") }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		stop()
+		drain, cancel := context.WithTimeout(context.Background(), write)
+		defer cancel()
+		if err := server.Shutdown(drain); err != nil {
+			server.Close()
+			return err
+		}
+		return nil
+	}
 }
