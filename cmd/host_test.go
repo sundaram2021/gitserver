@@ -130,6 +130,17 @@ func TestHostGitClients(t *testing.T) {
 	run(nil, true, "git", "add", "example")
 	run(nil, true, "git", "commit", "-m", "initial")
 	run(a, true, "git", "push", sshURL("alice", "one"), "main")
+	// Exercise a zero-update flush and new SSH transports. Verify the
+	// client exit status as well as every resulting branch on the server.
+	run(a, true, "git", "push", sshURL("alice", "one"), "main")
+	want := run(nil, true, "git", "rev-parse", "HEAD")
+	for i := range 8 {
+		ref := fmt.Sprintf("refs/heads/session-%d", i)
+		output := run(a, true, "git", "push", sshURL("alice", "one"), "HEAD:"+ref)
+		if strings.Contains(output, "Broken pipe") || run(nil, true, "git", "-C", "one.git", "rev-parse", ref) != want {
+			t.Fatalf("incomplete SSH push: %s", output)
+		}
+	}
 	run(bobEnv, true, "git", "clone", url+"/one.git", "copy")
 	run(bobEnv, false, "git", "push", url+"/one.git", "HEAD:topic")
 	run(bobEnv, false, "git", "push", sshURL("bob", "one"), "HEAD:topic")

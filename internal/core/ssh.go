@@ -80,7 +80,16 @@ func (h *host) handleSSH(raw net.Conn) {
 		if err != nil {
 			return
 		}
-		defer stream.Close()
+		// Finish the channel first. OpenSSH still sends channel-close and
+		// disconnect packets after reading the exit status. Dropping TCP
+		// here can make a successful Git push look like a broken pipe.
+		defer func() {
+			raw.SetDeadline(time.Now().Add(3 * time.Second))
+			stream.Close()
+			for extra := range channels {
+				extra.Reject(ssh.Prohibited, "one Git operation per connection")
+			}
+		}()
 		v2 := false
 		for r := range reqs {
 			if r.Type == "env" {
@@ -134,6 +143,7 @@ func (h *host) handleSSH(raw net.Conn) {
 			} else {
 				finish(200)
 			}
+			stream.CloseWrite()
 			stream.SendRequest("exit-status", false, ssh.Marshal(struct{ Code uint32 }{code}))
 			return
 		}
@@ -162,7 +172,14 @@ func (g gitRepo) serveSSH(parent context.Context, stream ssh.Channel, push, v2 b
 		if push {
 			var prefix bytes.Buffer
 			src := io.TeeReader(io.LimitReader(stream, 1<<20), &prefix)
-			if !g.checkUpdates(bufio.NewReader(src), false) {
+			reader := bufio.NewReader(src)
+			// An up-to-date client sends only a flush. Forward exactly
+			// that packet without forwarding any additional input.
+			if first, err := reader.Peek(4); err == nil && string(first) == "0000" {
+				io.WriteString(stdin, "0000")
+				return
+			}
+			if !g.checkUpdates(reader, false) {
 				fmt.Fprintln(stream.Stderr(), "GitServer accepts non-deleting branch pushes only")
 				return
 			}
