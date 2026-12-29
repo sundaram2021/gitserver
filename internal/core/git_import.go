@@ -1,9 +1,12 @@
 package core
 
 import (
+	"bufio"
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -70,66 +73,99 @@ type gitReader struct {
 	blobs   map[string]string
 	commits map[string]string
 	budget  int
+	input   io.Writer
+	output  *bufio.Reader
 }
 
-func (r *gitReader) read(args ...string) ([]byte, error) {
-	data, err := r.command(nil, min(gitObjectLimit, r.budget), args...)
-	r.budget -= len(data)
-	return data, err
+// One cat-file process for the entire conversion. Require exact object IDs,
+// types and byte counts before allocation. Never ask Git to dereference a name.
+func (r *gitReader) read(kind, id string) ([]byte, error) {
+	if !r.validID(id) {
+		return nil, fmt.Errorf("invalid Git ID")
+	}
+	if _, err := fmt.Fprintln(r.input, id); err != nil {
+		return nil, err
+	}
+	header, err := r.output.ReadSlice('\n')
+	if err != nil {
+		return nil, err
+	}
+	parts := strings.Fields(string(header))
+	if len(parts) != 3 || parts[0] != id || parts[1] != kind {
+		return nil, fmt.Errorf("expected %s %s", kind, id)
+	}
+	n, err := strconv.Atoi(parts[2])
+	if err != nil || n < 0 || n > min(gitObjectLimit, r.budget) {
+		return nil, fmt.Errorf("Git %s exceeds import budget", kind)
+	}
+	r.budget -= n
+	data := make([]byte, n+1)
+	if _, err := io.ReadFull(r.output, data); err != nil || data[n] != '\n' {
+		return nil, fmt.Errorf("truncated Git %s", kind)
+	}
+	return data[:n], nil
 }
 
 func (r *gitReader) snapshot(id string, c *commit) error {
-	listing, err := r.read("ls-tree", "-r", "-t", "-z", "--full-tree", id)
-	if err != nil {
-		return err
-	}
 	c.Files = tree{}
-	// Git can encode an explicit empty subtree. A flat file snapshot
-	// cannot represent it, so fail here instead of losing it on export.
-	emptyDirs := map[string]bool{}
-	for len(listing) > 0 {
-		var item []byte
-		var ok bool
-		item, listing, ok = bytes.Cut(listing, []byte{0})
-		meta, raw, sep := bytes.Cut(item, []byte{'\t'})
-		parts := strings.Fields(string(meta))
-		path := filepath.FromSlash(string(raw))
-		if !ok || !sep || !validFile(path) || c.Files[path] != "" || len(parts) != 3 || !r.validID(parts[2]) {
-			return fmt.Errorf("invalid Git tree entry %q", path)
+	type directory struct{ path, id string }
+	stack := []directory{{"", id}}
+	width := r.idWidth / 2
+	remaining := gitObjectLimit
+	for len(stack) > 0 {
+		dir := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		data, err := r.read("tree", dir.id)
+		if err != nil {
+			return err
 		}
-		delete(emptyDirs, filepath.Dir(path))
-		if parts[0] == "040000" && parts[1] == "tree" {
-			emptyDirs[path] = true
-			continue
+		if len(data) == 0 && dir.path != "" {
+			return fmt.Errorf("cannot represent empty Git directory %q", dir.path)
 		}
-		if parts[1] != "blob" || (parts[0] != "100644" && parts[0] != "100755") {
-			return fmt.Errorf("unsupported Git mode %s for %q (regular files only)", parts[0], path)
-		}
-		if parts[0] == "100755" {
-			c.Executable = append(c.Executable, path)
-		}
-		blob := parts[2]
-		if r.blobs[blob] == "" {
-			data, err := r.read("cat-file", "blob", blob)
-			if err != nil {
-				return err
+		seen := map[string]bool{}
+		for len(data) > 0 {
+			meta, rest, ok := bytes.Cut(data, []byte{0})
+			mode, name, sep := strings.Cut(string(meta), " ")
+			if !ok || !sep || len(rest) < width || seen[name] || !validFile(name) || strings.Contains(name, "/") || name == ".." {
+				return fmt.Errorf("invalid Git tree entry %q", name)
 			}
-			r.blobs[blob], err = writeObject(data)
-			if err != nil {
-				return err
+			seen[name] = true
+			path := filepath.Join(dir.path, name)
+			remaining -= len(path) + r.idWidth + 10
+			if remaining < 0 || len(path) > 4096 {
+				return fmt.Errorf("expanded Git tree exceeds import limit")
 			}
+			oid := hex.EncodeToString(rest[:width])
+			data = rest[width:]
+			switch mode {
+			case "40000":
+				stack = append(stack, directory{path, oid})
+				continue
+			case "100755":
+				c.Executable = append(c.Executable, path)
+			case "100644":
+			default:
+				return fmt.Errorf("unsupported Git mode %s for %q (regular files only)", mode, path)
+			}
+			if r.blobs[oid] == "" {
+				blob, err := r.read("blob", oid)
+				if err != nil {
+					return err
+				}
+				r.blobs[oid], err = writeObject(blob)
+				if err != nil {
+					return err
+				}
+			}
+			c.Files[path] = r.blobs[oid]
 		}
-		c.Files[path] = r.blobs[blob]
-	}
-	for dir := range emptyDirs {
-		return fmt.Errorf("cannot represent empty Git directory %q", dir)
 	}
 	slices.Sort(c.Executable)
 	return c.Files.validate()
 }
 
 func (r *gitReader) importCommit(id string) error {
-	data, err := r.read("cat-file", "commit", id)
+	data, err := r.read("commit", id)
 	if err != nil {
 		return err
 	}
@@ -189,7 +225,27 @@ func ImportGit(path, branch string, worktree bool) error {
 	if len(ids) == 0 || len(ids) > gitCommitLimit {
 		return fmt.Errorf("expected 1–%d Git commits", gitCommitLimit)
 	}
-	r := gitReader{gitRepo: g, blobs: map[string]string{}, commits: map[string]string{}, budget: gitImportLimit}
+	cmd := g.localCommand("cat-file", "--batch")
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		in.Close()
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	defer func() {
+		if cmd.ProcessState == nil {
+			in.Close()
+			cmd.Process.Kill()
+			cmd.Wait()
+		}
+	}()
+	r := gitReader{gitRepo: g, input: in, output: bufio.NewReader(out), blobs: map[string]string{}, commits: map[string]string{}, budget: gitImportLimit}
 	for _, id := range ids {
 		if !g.validID(id) {
 			return fmt.Errorf("invalid Git commit ID")
@@ -197,6 +253,10 @@ func ImportGit(path, branch string, worktree bool) error {
 		if err := r.importCommit(id); err != nil {
 			return fmt.Errorf("import Git commit %s: %w", id, err)
 		}
+	}
+	in.Close()
+	if err := cmd.Wait(); err != nil {
+		return fmt.Errorf("git cat-file: %w", err)
 	}
 	if r.commits[tip] == "" {
 		return fmt.Errorf("missing Git tip")

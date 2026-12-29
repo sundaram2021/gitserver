@@ -24,11 +24,12 @@ const (
 	maxPush        = 128 << 20
 )
 
-// One explicitly selected repository per listener. Neither the filesystem
+// One explicitly selected repository per handler. Neither the filesystem
 // path nor the name of an executable ever comes from the request.
 type gitHTTP struct {
 	repo   gitRepo
 	writer *x509.Certificate
+	queued bool
 	slots  chan struct{}
 }
 
@@ -47,14 +48,21 @@ func ServeGit(path, address string) error {
 	}
 	h := &gitHTTP{repo: g, writer: writer, slots: make(chan struct{}, 4)}
 	if writer != nil {
-		// A local symbolic branch could otherwise redirect a push to a
-		// different namespace. Network clients cannot create symbolic refs.
-		syms, err := g.command(nil, 1<<20, "for-each-ref", "--format=%(symref)", "refs/heads/")
-		if err != nil || len(bytes.TrimSpace(syms)) != 0 {
-			return fmt.Errorf("cannot enable pushes without verifying all branches are direct refs")
+		if err := g.validateWrites(); err != nil {
+			return err
 		}
 	}
 	return serveMTLS(address, gitMount, cfg, h, 2*time.Minute, 5*time.Minute)
+}
+
+func (g gitRepo) validateWrites() error {
+	// A local symbolic branch could otherwise redirect a push to a
+	// different namespace. Network clients cannot create symbolic refs.
+	syms, err := g.command(nil, 1<<20, "for-each-ref", "--format=%(symref)", "refs/heads/")
+	if err != nil || len(bytes.TrimSpace(syms)) != 0 {
+		return fmt.Errorf("cannot enable pushes without verifying all branches are direct refs")
+	}
+	return nil
 }
 
 func (h *gitHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -88,16 +96,23 @@ func (h *gitHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "read-only client", http.StatusForbidden)
 		return
 	}
-	select {
-	case h.slots <- struct{}{}:
-		defer func() { <-h.slots }()
-	default:
-		w.Header().Set("Retry-After", "2")
-		http.Error(w, "busy", http.StatusServiceUnavailable)
-		return
+	if h.queued {
+		if !acquireSlot(r.Context(), h.slots) {
+			w.Header().Set("Retry-After", "2")
+			http.Error(w, "busy", 503)
+			return
+		}
+	} else {
+		select {
+		case h.slots <- struct{}{}:
+		default:
+			w.Header().Set("Retry-After", "2")
+			http.Error(w, "busy", http.StatusServiceUnavailable)
+			return
+		}
 	}
-
-	var body *os.File
+	defer func() { <-h.slots }()
+	var body io.Reader
 	if !advertise {
 		if r.Header.Get("Content-Type") != "application/x-"+service+"-request" {
 			http.Error(w, "invalid request type", http.StatusUnsupportedMediaType)
@@ -107,16 +122,27 @@ func (h *gitHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if push {
 			limit = maxPush
 		}
-		var status int
-		body, status = readGitRequest(w, r, limit)
-		if status != 0 {
-			http.Error(w, http.StatusText(status), status)
-			return
-		}
-		defer removeGitRequest(body)
-		if push && !h.repo.branchUpdates(io.NewSectionReader(body, 0, 1<<20)) {
-			http.Error(w, "expected non-deleting branch updates", http.StatusForbidden)
-			return
+		// Small uncompressed fetch negotiations are common. Avoid creating
+		// a temporary file for every ls-refs without buffering a push.
+		if !push && r.ContentLength > 0 && r.ContentLength <= 64<<10 && r.Header.Get("Content-Encoding") == "" {
+			data, err := io.ReadAll(io.LimitReader(r.Body, r.ContentLength+1))
+			if err != nil || int64(len(data)) != r.ContentLength {
+				http.Error(w, "invalid body", 400)
+				return
+			}
+			body = bytes.NewReader(data)
+		} else {
+			file, status := readGitRequest(w, r, limit)
+			if status != 0 {
+				http.Error(w, http.StatusText(status), status)
+				return
+			}
+			defer removeGitRequest(file)
+			if push && !h.repo.branchUpdates(io.NewSectionReader(file, 0, 1<<20)) {
+				http.Error(w, "expected non-deleting branch updates", http.StatusForbidden)
+				return
+			}
+			body = file
 		}
 	}
 	version2 := !push && r.Header.Get("Git-Protocol") == "version=2"
@@ -152,7 +178,10 @@ func (h *gitHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // handing the unmodified request to receive-pack. It still validates ref
 // names, old tips, object connectivity, fast-forwards and the pack itself.
 func (g gitRepo) branchUpdates(src io.Reader) bool {
-	in := bufio.NewReader(src)
+	return g.checkUpdates(bufio.NewReader(src), true)
+}
+
+func (g gitRepo) checkUpdates(in *bufio.Reader, allowProbe bool) bool {
 	var prefix [4]byte
 	var packet [65516]byte
 	seen := map[string]bool{}
@@ -170,6 +199,9 @@ func (g gitRepo) branchUpdates(src io.Reader) bool {
 			}
 			// Git probes authentication before a chunked push with a
 			// single flush packet and no command list.
+			if !allowProbe {
+				return false
+			}
 			_, err := in.ReadByte()
 			return err == io.EOF
 		}
@@ -245,6 +277,10 @@ func removeGitRequest(f *os.File) {
 }
 
 func (h *gitHTTP) command(ctx context.Context, push, advertise, version2 bool) *exec.Cmd {
+	return h.repo.rpc(ctx, push, advertise, version2, true)
+}
+
+func (g gitRepo) rpc(ctx context.Context, push, advertise, version2, stateless bool) *exec.Cmd {
 	args := []string{"--no-replace-objects", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "protocol.allow=never", "-c", "pack.threads=2"}
 	if push {
 		// Keep repository-specific receive.hideRefs rules intact. Git
@@ -255,12 +291,14 @@ func (h *gitHTTP) command(ctx context.Context, push, advertise, version2 bool) *
 	} else {
 		args = append(args, "upload-pack")
 	}
-	args = append(args, "--stateless-rpc")
+	if stateless {
+		args = append(args, "--stateless-rpc")
+	}
 	if advertise {
 		args = append(args, "--advertise-refs")
 	}
-	cmd := exec.CommandContext(ctx, "git", append(args, h.repo.dir)...)
-	cmd.Dir = h.repo.dir
+	cmd := exec.CommandContext(ctx, "git", append(args, g.dir)...)
+	cmd.Dir = g.dir
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull}
 	if version2 {
 		cmd.Env = append(cmd.Env, "GIT_PROTOCOL=version=2")

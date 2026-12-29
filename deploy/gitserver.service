@@ -1,0 +1,28 @@
+[Unit]
+Description=GitServer private repositories
+After=network.target
+
+[Service]
+Type=simple
+User=gitserver
+Group=gitserver
+WorkingDirectory=/srv/git
+Environment=GITSERVER_CA=/etc/gitserver/client-ca.pem
+Environment=GITSERVER_CERT=/etc/gitserver/server.pem
+Environment=GITSERVER_KEY=/etc/gitserver/server.key
+ExecStartPre=/usr/local/bin/mygitserver check-config /etc/gitserver/host.json
+ExecStart=/usr/local/bin/mygitserver host /etc/gitserver/host.json
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=330
+UMask=0077
+LimitNOFILE=16384
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/git
+
+[Install]
+WantedBy=multi-user.target

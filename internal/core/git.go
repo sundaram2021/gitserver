@@ -26,8 +26,8 @@ func (g gitRepo) validID(id string) bool {
 
 const (
 	gitObjectLimit = 32 << 20
-	gitImportLimit = 128 << 20
-	gitCommitLimit = 4096
+	gitImportLimit = 256 << 20
+	gitCommitLimit = 65536
 )
 
 type boundedOutput struct {
@@ -47,7 +47,7 @@ func (out *boundedOutput) Write(p []byte) (int, error) {
 // Keep a caller's Git environment (for instance a hook's GIT_DIR or an
 // alternate index) from redirecting operations. Only trusted local Git
 // repositories should be used, as Git still reads their own configuration.
-func (g gitRepo) command(input []byte, limit int, args ...string) ([]byte, error) {
+func (g gitRepo) localCommand(args ...string) *exec.Cmd {
 	flags := []string{"--git-dir=" + g.dir, "--no-replace-objects", "--no-pager",
 		"-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "protocol.allow=never"}
 	cmd := exec.Command("git", append(flags, args...)...)
@@ -57,6 +57,11 @@ func (g gitRepo) command(input []byte, limit int, args ...string) ([]byte, error
 		}
 	}
 	cmd.Env = append(cmd.Env, "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=")
+	return cmd
+}
+
+func (g gitRepo) command(input []byte, limit int, args ...string) ([]byte, error) {
+	cmd := g.localCommand(args...)
 	stdout, stderr := &boundedOutput{limit: limit}, &boundedOutput{limit: 8192}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = bytes.NewReader(input), stdout, stderr
 	err := cmd.Run()

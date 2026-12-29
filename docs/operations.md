@@ -1,6 +1,6 @@
 # Operating GitServer
 
-Choose the protocol to match the client. The listeners are separate processes. Both require TLS 1.3 and verified client certificates. Keep the bind address on loopback for local use or bind to an explicit private interface.
+For multiple repositories, per-user permissions, SSH and monitoring, use [host mode](hosting.md). The two single-repository commands below remain available. Each uses a separate HTTPS process with TLS 1.3 and verified client certificates. Bind to loopback or an explicit private interface.
 
 | Listener | Storage | Client | Default write policy |
 | --- | --- | --- | --- |
@@ -22,7 +22,7 @@ All paths refer to PEM files. The writer pin must contain one leaf certificate. 
 
 ## Native Git
 
-Start with the [hosting example](../Readme.md#host-a-git-repository). To enable writes, restart with the same CA, server certificate and key plus the writer pin.
+For one bare repository, set the three server identity variables above. Add a writer pin to enable pushes, as shown below. Omit it for read-only service.
 
 ```bash
 export GITSERVER_WRITER_CERT=/etc/gitserver/writer.pem
@@ -46,7 +46,11 @@ Use full, locally stored repositories without linked worktrees or symbolic branc
 
 ## GitServer peers
 
-The peer protocol exchanges the selected GitServer branch’s reachable snapshots. A push updates the remote branch only. Use `serve --read-only` for a mirror. To allow one writer, configure the four server paths in the identity table and run the following from an initialized repository.
+HTTPS peers exchange the selected branch’s snapshots. Push checks the remote tip first. Pull offers recent commits and progressively older ancestors. If a common base is agreed, the sender omits objects already reachable from that base. Peers can fall back to a full pack when no common base is found or the other endpoint uses the older protocol. The transfer limit applies to each pack, so large initial histories may require a filesystem copy first.
+
+New snapshot objects from 512 bytes through 32 MiB are stored with zlib when compression reduces their size. IDs are computed over uncompressed content. Existing raw objects remain readable. Upgrade all programs sharing a storage directory before writing compressed objects. Older builds cannot read them directly. Keep a backup before upgrading.
+
+A push updates the remote branch only. Use `serve --read-only` for a mirror. To allow one writer, configure the four server paths in the identity table and run the following from an initialized repository.
 
 ```bash
 mygitserver serve 127.0.0.1:8443
@@ -69,13 +73,13 @@ For a local filesystem peer, use its initialized directory path instead of the U
 
 | Operation | Limit |
 | --- | --- |
-| Native Git HTTPS | Four concurrent requests, two minutes for incoming data and two minutes for a Git RPC. The response deadline is five minutes. |
+| Single-repository Git HTTPS | Four concurrent requests, two minutes for incoming data and two minutes for a Git RPC. The response deadline is five minutes. |
 | Git fetch negotiation | 4 MiB per request. Outgoing packs stream from Git. |
 | Git push | 128 MiB per request before and after decompression, up to 256 branch commands in the first 1 MiB |
 | GitServer peer HTTPS | Two concurrent requests, 8 MiB of raw objects, 8,192 objects and a 16 MiB JSON body |
-| Local Git import | 4,096 commits, 32 MiB per object or tree listing and 128 MiB combined for commit bytes, tree listings and unique blobs |
+| Local Git import | 65,536 commits, 32 MiB per object or expanded tree, 256 MiB combined for commit bytes, tree objects and unique blobs. Paths are limited to 4,096 bytes. |
 
-Plan for up to 512 MiB of simultaneous temporary request files, plus space for Git objects and unpacking. Use a private, capacity-limited temporary directory. Apply deployment-specific disk, memory and network quotas to the process and its children. Body limits do not cap the on-disk expansion of a Git pack or the size of an outgoing clone. Restrict network access to trusted clients. The service has no global bandwidth control or high-availability failover.
+For the four-worker single-repository listener, plan for up to 512 MiB of simultaneous temporary request files, plus space for Git objects and unpacking. Use a private, capacity-limited temporary directory. Apply deployment-specific disk, memory and network quotas to the process and its children. Body limits do not cap the on-disk expansion of a Git pack or the size of an outgoing clone. Restrict network access to trusted clients. The service has no global bandwidth control or high-availability failover.
 
 ## Backup and recovery
 

@@ -1,123 +1,78 @@
 # GitServer
 
-[![CI](https://github.com/sundaram2021/gitserver/actions/workflows/ci.yml/badge.svg)](https://github.com/sundaram2021/gitserver/actions/workflows/ci.yml)
+**Host private Git repositories over HTTPS and SSH with one Go service.** Developers keep using `git clone`, `git fetch` and `git push`. Operators control access in one JSON file.
 
-**Host a private Git repository over mutual TLS or work locally with a snapshot-based version control CLI written in Go.** Standard Git clients can clone, fetch and push over HTTPS. The CLI can import a Git branch, merge or replay commits, and export it back with the original commit IDs intact for unchanged history.
+[![CI](https://github.com/sundaram2021/gitserver/actions/workflows/ci.yml/badge.svg)](https://github.com/sundaram2021/gitserver/actions/workflows/ci.yml) [Try it](#try-it-locally) · [Deploy](docs/hosting.md) · [Benchmarks](#benchmarks) · [CLI](docs/workflows.md#command-reference) · [Recovery](docs/operations.md#backup-and-recovery)
 
-[Quick start](#quick-start) · [Git round trip](#from-git-to-gitserver-and-back) · [Hosting](#host-a-git-repository) · [CLI reference](docs/workflows.md#command-reference) · [Operations](docs/operations.md) · [Contributing](#contributing)
+![A GitServer terminal session starts the host, pushes main, clones the repository and verifies the commit.](docs/demo.gif)
 
-| I want to | Use |
-| --- | --- |
-| Clone, fetch and push with an existing Git client | `git-serve` with a **bare Git repository** |
-| Track files, resolve conflicts and replay a branch | `init`, `add`, `commit`, `merge` and `rebase` in a **GitServer working directory** |
-| Exchange snapshots between GitServer peers | `push` and `pull` with a local path or a `serve` HTTPS endpoint |
-| Move history between the two formats | `git-import` and `git-export` with local paths |
+## Try it locally
 
-## Quick start
-
-Build with Go 1.22.6 or newer. The CLI has no third-party Go dependencies. Native Git operations also need a current, patched Git installation with HTTPS support. The examples use Git 2.30 or newer.
+Install Go 1.26+, Git with HTTPS support, Bash and OpenSSL. The demo creates two temporary repositories, starts a local server with disposable certificates, pushes a commit, clones it and checks both copies with `git fsck --strict`. It cleans up on exit.
 
 ```bash
 git clone https://github.com/sundaram2021/gitserver.git
 cd gitserver
-go build -trimpath -o ./bin/mygitserver ./cmd
-export PATH="$PWD/bin:$PATH"
-mygitserver --help
+bash scripts/demo.sh
 ```
 
-Record a first snapshot in a new directory. The subshell keeps your shell in the source directory.
+## Run a private host
+
+Build the binary and follow the [hosting guide](docs/hosting.md) to set up your bare repositories, identities and TLS paths. Validate the configuration before listening for requests.
 
 ```bash
+go build -trimpath -o ./bin/mygitserver ./cmd
+./bin/mygitserver check-config /etc/gitserver/host.json
+./bin/mygitserver host /etc/gitserver/host.json
+```
+
+| Capability | How it works |
+| --- | --- |
+| Repository access | Grant each user read or write access per repository. Writers can create branches and push fast-forwards. |
+| Standard Git clients | HTTPS with mutual TLS and optional SSH with public keys. Git handles pack negotiation and storage. |
+| Operations | Shared worker limit, graceful shutdown, authenticated health checks, Prometheus metrics and optional OpenTelemetry traces. |
+| Deployment | Single host with local storage. [Sample systemd service](deploy/gitserver.service) and [backup procedure](docs/operations.md#backup-and-recovery). |
+
+Force pushes, remote branch deletions and tag writes are disabled. Plan for independent backups and downtime during failover. There is no built-in replication.
+
+## Benchmarks
+
+**Completed Git commands per second at 64 concurrent clients** across three rounds. Higher values mean higher throughput.
+
+| HTTPS operation | GitServer | Git HTTP backend | Gitea |
+| --- | ---: | ---: | ---: |
+| Look up main | 158.30 | 121.37 | 86.75 |
+| Clone a bare repository | 25.29 | 28.50 | 21.78 |
+| Push a new branch | 48.26 | 69.69 | 8.26 |
+| Fetch one new commit | 86.12 | 67.14 | 44.03 |
+
+All 5,888 GitServer operations succeeded. At 128 concurrent clients, the GitServer stress run completed 4,096 lookups and 256 clones. Clone p95 rose from 3.48 seconds at 64 clients to 7.66 seconds at 128. All repository integrity checks passed.
+
+The clients and servers shared a nine-CPU Linux host. Each started with 64 commits and 1 MiB of file content. GitServer and Git 2.56.1 via CGI used mutual TLS. Gitea 29.0.0 used token authentication and SQLite. The results reflect these specific setups and short bursts of traffic.
+
+[Full measurements and methodology](bench/README.md) · [Raw timings](bench/results.json) · [Reproduce the run](bench/run.py)
+
+## Work with local snapshots
+
+The optional CLI stores versioned snapshots in `.mygitserver/`. It supports three-way merges, rebase previews, recovery after interrupted worktree updates and incremental peer sync. New objects use compression when it saves space. Unchanged Git commits retain their original IDs across import and export.
+
+```bash
+export PATH="$PWD/bin:$PATH"
 (
   cd "$(mktemp -d)" || exit 1
   mygitserver init
-  printf 'First draft\n' > story.txt
+  echo "First draft" > story.txt
   mygitserver add story.txt
   mygitserver commit -m "Start the story"
-  mygitserver show story.txt
   mygitserver fsck
 )
 ```
 
-The last two commands print `First draft` and an integrity summary for one branch, one commit and one file object. GitServer keeps its index, objects and branch references in `.mygitserver/`. Use `--worktree` on checkout, merge, pull, import or rebase to update files on disk. By default those commands change history only.
+The bridge imports up to 65,536 commits within the [size limits](docs/operations.md#resource-limits). Symlinks, submodules and shallow histories are outside its scope. These import limits apply only to the snapshot CLI. [Try a merge or rebase](docs/workflows.md) or [configure a peer](docs/operations.md#gitserver-peers).
 
-## Host a Git repository
+## Verify a build
 
-Try a complete HTTPS exchange without setting up certificates. The integration test creates an ephemeral CA and three identities, starts local servers, runs stock Git clients and verifies each bare repository with `git fsck --strict`.
-
-```bash
-go test -v -count=1 ./cmd -run '^TestNativeGitHTTPS$'
-```
-
-To host your own repository, supply a server certificate valid for your hostname or IP and a dedicated CA for client certificates. Keep the private keys outside the repository. On the server, run the following with your PEM paths.
-
-```bash
-git init --bare -b main /srv/git/project.git
-export GITSERVER_CA=/etc/gitserver/client-ca.pem
-export GITSERVER_CERT=/etc/gitserver/server.pem
-export GITSERVER_KEY=/etc/gitserver/server.key
-mygitserver git-serve /srv/git/project.git 127.0.0.1:9443
-```
-
-This serves one repository at `https://127.0.0.1:9443/repo.git`. **Access defaults to read-only.** Set `GITSERVER_WRITER_CERT` to one authorized client’s public leaf certificate and restart to permit branch creation and fast-forward pushes. Every client must still authenticate with a certificate issued by the trusted CA.
-
-In another shell, connect with standard Git using client-side credentials.
-
-```bash
-export GIT_SSL_CAINFO="$HOME/.config/gitserver/server-ca.pem"
-export GIT_SSL_CERT="$HOME/.config/gitserver/client.pem"
-export GIT_SSL_KEY="$HOME/.config/gitserver/client.key"
-git clone https://127.0.0.1:9443/repo.git review
-git -C review fetch origin
-```
-
-A fresh bare repository is empty until its first push. See the [operations guide](docs/operations.md) for publishing a branch, setting up GitServer peers, key rotation, limits and recovery.
-
-## From Git to GitServer and back
-
-Run this self-contained example from the source directory in Bash. It creates temporary repositories and verifies the original parent ID after the round trip.
-
-```bash
-demo=$(mktemp -d)
-vcs="$demo/mygitserver"
-go build -o "$vcs" ./cmd
-
-git init -b main --object-format=sha1 "$demo/source"
-git init --bare -b main --object-format=sha1 "$demo/exchange.git"
-printf 'First draft\n' > "$demo/source/story.txt"
-git -C "$demo/source" add story.txt
-git -C "$demo/source" -c user.name=Demo -c user.email=demo@example.org \
-  -c commit.gpgSign=false commit -m "Start in Git"
-
-mkdir "$demo/lab"
-cd "$demo/lab"
-"$vcs" init
-"$vcs" git-import --worktree ../source
-printf 'A second line from GitServer\n' >> story.txt
-"$vcs" add story.txt
-"$vcs" commit -m "Continue in GitServer"
-"$vcs" fsck
-"$vcs" git-export ../exchange.git
-
-git clone ../exchange.git ../review
-git -C ../review log --oneline
-cat ../review/story.txt
-git -C ../review fsck --strict
-test "$(git -C ../review rev-parse HEAD^)" = "$(git -C ../source rev-parse HEAD)"
-```
-
-The clone has both lines and two commits. The last check verifies that the parent in the clone has the original Git commit ID. Running `"$vcs" git-import ../exchange.git` again prints `Already up to date`.
-
-## Compatibility
-
-- **Native Git hosting** uses Git’s own `upload-pack` and `receive-pack` with SHA-1 or SHA-256 repositories. The server supports protocol v2 fetches and v0 clients. Only branch updates are accepted for pushes. Non-fast-forward updates, deletions and tag writes are rejected.
-- **The local bridge** imports a complete branch from a trusted working or bare repository. Export to a bare repository of the same object format. Unchanged native commits retain exact messages, author information, signature headers and executable flags. Signatures are preserved without verification. New snapshots use `GitServer <gitserver@localhost>`.
-- **GitServer snapshots** track regular files, UTF-8 paths and up to two parents. Imported symlinks, submodules, explicit empty subdirectories, shallow histories and linked worktrees are unsupported by the bridge. Use native hosting for histories outside these limits.
-- **Merging and replay** use a common ancestor and line-based three-way merge. Conflicts pause for review without inserting markers into working files. Rebase offers a preview and preserves a recovery branch. [Try the guided examples](docs/workflows.md).
-
-## Contributing
-
-Use a supported platform with a C compiler for the race detector and Git with HTTPS support for the integration tests. Run checks from the repository root.
+The integration suite uses real Git and OpenSSH clients, ephemeral keys and temporary repositories. Install a C compiler for the race detector.
 
 ```bash
 go mod verify
@@ -125,7 +80,3 @@ go vet ./...
 go build ./...
 go test -race -count=1 ./...
 ```
-
-The [CLI tests](cmd) launch real processes using isolated repositories and temporary credentials. The [core tests](internal/core) also simulate interrupted updates, corrupt objects, invalid requests and conflicts. Native Git tests skip if Git is missing.
-
-For a bug report, include your OS, Go and Git versions and the smallest reproduction you can share. Remove private data and credentials. For a pull request, include a regression test and update the [command reference](docs/workflows.md#command-reference) for behavior changes.

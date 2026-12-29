@@ -38,7 +38,7 @@ func openPeer(path string) (repository, error) {
 
 // Only transfer reachable commits and their blobs. Never copy the source
 // worktree, config, index or unrelated objects. Verify before moving a ref.
-func copyHistory(src, dst repository, g graph) error {
+func (g graph) objects() map[string]bool {
 	ids := make(map[string]bool)
 	for id, c := range g.commits {
 		ids[id] = true
@@ -46,17 +46,21 @@ func copyHistory(src, dst repository, g graph) error {
 			ids[blob] = true
 		}
 	}
-	for id := range ids {
-		data, err := src.readObject(id)
-		if err != nil {
-			return err
-		}
+	return ids
+}
+
+func copyHistory(src, dst repository, g graph) error {
+	for id := range g.objects() {
 		if _, err := dst.readObject(id); err == nil {
 			continue
 		} else if !os.IsNotExist(err) {
 			return err
 		}
-		if err := replace(dst.path(filepath.Join(objects, id)), data); err != nil {
+		data, err := src.readObject(id)
+		if err != nil {
+			return err
+		}
+		if err := replace(dst.path(filepath.Join(objects, id)), encodeObject(data)); err != nil {
 			return err
 		}
 	}

@@ -19,6 +19,10 @@ type graph struct {
 // Visit both parents, including commits reachable exclusively via a merge.
 // Iterative post-order traversal avoids recursion on long histories.
 func (r repository) ancestry(tips ...string) (graph, error) {
+	return walkCommits(r.readCommit, tips...)
+}
+
+func walkCommits(load func(string) (commit, error), tips ...string) (graph, error) {
 	g := graph{commits: make(map[string]commit)}
 	stack := append([]string(nil), tips...)
 	seen := map[string]bool{"": true}
@@ -31,7 +35,7 @@ func (r repository) ancestry(tips ...string) (graph, error) {
 		c, ok := g.commits[id]
 		if !ok {
 			var err error
-			c, err = r.readCommit(id)
+			c, err = load(id)
 			if err != nil {
 				return graph{}, err
 			}

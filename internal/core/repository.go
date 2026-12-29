@@ -149,7 +149,10 @@ func (r repository) branchTip(branch string) (string, error) {
 
 func writeObject(data []byte) (string, error) {
 	id := utils.GenerateHash(string(data))
-	return id, replace(filepath.Join(objects, id), data)
+	if _, err := local.readObject(id); err == nil {
+		return id, nil
+	}
+	return id, replace(filepath.Join(objects, id), encodeObject(data))
 }
 
 func readObject(id string) ([]byte, error) { return local.readObject(id) }
@@ -162,10 +165,7 @@ func (r repository) readObject(id string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if utils.GenerateHash(string(data)) != id {
-		return nil, fmt.Errorf("corrupt object %s", id)
-	}
-	return data, nil
+	return decodeObject(id, data)
 }
 
 // LockWrites serializes CLI writers. Never wait for a peer while holding a

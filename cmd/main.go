@@ -15,7 +15,7 @@ var (
 	memprofile = flag.String("memprofile", "", "write memory profile to file")
 )
 
-const usage = `GitServer · versioned file snapshots in .mygitserver/
+const usage = `GitServer · private Git hosting and versioned snapshots
 
 Usage
   mygitserver [profile flags] <command> [options]
@@ -45,6 +45,8 @@ GitServer peers
   pull [--worktree] <path-or-https-url> [branch]
 
 Native Git
+  host <config.json>         Serve multiple repositories over HTTPS and optional SSH
+  check-config <config.json> Validate hosting configuration and identities
   git-import [--worktree] <git-path> [branch]
   git-export <bare-git-path> [branch]
   git-serve <bare-git-path> [host:port]  Serve Git over mutual TLS (read-only by default)
@@ -136,6 +138,11 @@ func run(args []string) error {
 		return core.RecoverWorktree()
 	case "init":
 		return core.InitializeRepository()
+	case "host", "check-config":
+		if len(args) != 2 {
+			return fmt.Errorf("usage: mygitserver %s <config.json>", args[0])
+		}
+		return core.Host(args[1], args[0] == "check-config")
 	case "git-serve":
 		if len(args) < 2 || len(args) > 3 {
 			return fmt.Errorf("usage: mygitserver git-serve <bare-git-path> [host:port]")

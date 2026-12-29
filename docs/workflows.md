@@ -154,6 +154,8 @@ Run `mygitserver --help` for offline usage, including the optional profiling fla
 | `log` | Walk both parents of every merge and display each reachable commit once. |
 | `git-import [--worktree] <git-path> [branch]` | Integrate a local Git branch using the same conflict handling as pull. |
 | `git-export <bare-git-path> [branch]` | Publish the current branch to a bare Git repository with a fast-forward check. |
+| `check-config <config.json>` | Validate identities, repository settings and permissions before startup. |
+| `host <config.json>` | Host multiple Git repositories over HTTPS and optional SSH. See [hosting](hosting.md). |
 | `git-serve <bare-git-path> [host:port]` | Serve native Git at `/repo.git` over mutual TLS. Defaults to `127.0.0.1:9443` and read-only access. |
 | `fsck` | Check reachable commits and file objects, references, the index and active merge. |
 | `recover` | Finish cleanup after publication or roll back an interrupted worktree update. |
